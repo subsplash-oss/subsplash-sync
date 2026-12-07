@@ -2138,6 +2138,59 @@ static void test_scheduler_start_clears_queued_action(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_watchdog_waits_for_output_retry(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-wr", "scheduled", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	s.action = SCHED_ACTION_NONE;
+
+	/* The output fails and a retry is pending past the deadline. */
+	sched_atomic_store(&s.output_failure_event, 1);
+	scheduler_poll_once(&s);
+	assert_true(s.output_retry_pending);
+
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(s.watchdog_restarts, 0);
+	assert_true(s.output_retry_pending);
+
+	/* At the restart cap, a pending retry also holds the give-up. */
+	s.watchdog_restarts = SCHED_WATCHDOG_MAX_RESTARTS;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_false(s.watchdog_gave_up);
+	assert_true(s.watchdog_deadline > 0);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_poll_interval_retry_holds_watchdog(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	/* A pending retry 20s out wins over a watchdog deadline 5s out. */
+	s.acted_started = true;
+	s.output_retry_pending = true;
+	s.output_retry_at = time(NULL) + SCHED_OUTPUT_RETRY_SEC;
+	s.watchdog_deadline = time(NULL) + 5;
+
+	int interval = compute_poll_interval(&s);
+	assert_true(interval >= SCHED_OUTPUT_RETRY_SEC - 2 && interval <= SCHED_OUTPUT_RETRY_SEC);
+
+	destroy_test_scheduler(&s);
+}
+
 /* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
@@ -2245,6 +2298,8 @@ int main(void)
 		cmocka_unit_test(test_retry_after_cached_stop_keeps_stop),
 		cmocka_unit_test(test_runner_sync_off_cancels_restart),
 		cmocka_unit_test(test_scheduler_start_clears_queued_action),
+		cmocka_unit_test(test_watchdog_waits_for_output_retry),
+		cmocka_unit_test(test_poll_interval_retry_holds_watchdog),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

@@ -292,9 +292,11 @@ int compute_poll_interval(const scheduler_t *scheduler)
 	/*
 	 * Wake in time for the watchdog deadline so a stream that never
 	 * reaches live is restarted close to SCHED_WATCHDOG_SEC after start.
+	 * A pending output retry holds the watchdog, and the retry clamp
+	 * above sets the wake time.
 	 */
 	if (scheduler->watchdog_deadline > 0 && !scheduler->watchdog_gave_up && scheduler->acted_started &&
-	    !scheduler->acted_stopped) {
+	    !scheduler->acted_stopped && !scheduler->output_retry_pending) {
 		long secs_to_watchdog = (long)(scheduler->watchdog_deadline - now);
 
 		if (secs_to_watchdog <= 0) {
@@ -483,9 +485,13 @@ static bool restart_ends_after_stop(const scheduler_t *scheduler, time_t now)
 	return now + SCHED_RESTART_DELAY_SEC >= scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60);
 }
 
+/*
+ * The watchdog waits while an output retry is pending. The retry restarts
+ * the stream and gives it a full watchdog window.
+ */
 static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now)
 {
-	if (scheduler->watchdog_deadline <= 0)
+	if (scheduler->watchdog_deadline <= 0 || scheduler->output_retry_pending)
 		return false;
 	if (!is_scheduled || simulated)
 		return false;
@@ -500,7 +506,7 @@ static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled
 
 static bool watchdog_give_up_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now)
 {
-	if (scheduler->watchdog_deadline <= 0)
+	if (scheduler->watchdog_deadline <= 0 || scheduler->output_retry_pending)
 		return false;
 	if (!is_scheduled || simulated)
 		return false;
