@@ -33,6 +33,21 @@ extern "C" {
  */
 #define SCHED_RESTART_DELAY_SEC 30
 
+/*
+ * Auto-start fires this many seconds after the start-lead trigger so the
+ * publish does not land on the :00 minute boundary.
+ */
+#define SCHED_START_OFFSET_SEC 10
+
+/* Restart a stream that has not reached live within this window. */
+#define SCHED_WATCHDOG_SEC 90
+
+/* Maximum watchdog restarts per broadcast before giving up. */
+#define SCHED_WATCHDOG_MAX_RESTARTS 3
+
+/* Delay before re-starting after the OBS output fails. */
+#define SCHED_OUTPUT_RETRY_SEC 20
+
 typedef struct {
 	subsplash_client_t api;
 	pthread_t thread;
@@ -46,6 +61,28 @@ typedef struct {
 	char acted_broadcast_id[SUBSPLASH_MAX_ID];
 	bool acted_started;
 	bool acted_stopped;
+
+	/*
+	 * Watchdog: restart a stream that never reaches live. Owned by the
+	 * poll thread.
+	 */
+	time_t watchdog_deadline;
+	int watchdog_restarts;
+
+	/* Output retry: re-start after the OBS output fails. Poll-thread owned. */
+	bool output_retry_pending;
+	time_t output_retry_at;
+
+	/* Manual stop guard and live state, owned by the poll thread. */
+	bool user_stopped;
+	bool broadcast_live;
+
+	/*
+	 * OBS output-stop events. The output-stop callback sets one and wakes
+	 * the poll thread, which drains it on the next poll.
+	 */
+	volatile long user_stop_event;
+	volatile long output_failure_event;
 
 	/*
 	 * Cached start/end times from the tracked broadcast. Start is
@@ -92,6 +129,8 @@ void scheduler_stop(scheduler_t *scheduler);
 void scheduler_destroy(scheduler_t *scheduler);
 long scheduler_consume_action(scheduler_t *scheduler);
 void scheduler_wake(scheduler_t *scheduler);
+void scheduler_note_user_stop(scheduler_t *scheduler);
+void scheduler_note_output_failure(scheduler_t *scheduler);
 void scheduler_get_status(scheduler_t *scheduler, char *status, size_t status_len, char *next_broadcast,
 			  size_t next_broadcast_len, char *last_activity, size_t last_activity_len);
 int compute_poll_interval(const scheduler_t *scheduler);
