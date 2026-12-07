@@ -1148,6 +1148,45 @@ static void test_last_event_survives_monitoring_poll(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_output_retry_delay_backs_off(void **state)
+{
+	(void)state;
+	assert_int_equal(compute_output_retry_delay(0), 20);
+	assert_int_equal(compute_output_retry_delay(1), 40);
+	assert_int_equal(compute_output_retry_delay(2), 80);
+	assert_int_equal(compute_output_retry_delay(3), 120);
+	assert_int_equal(compute_output_retry_delay(10), 120);
+}
+
+static void test_output_retry_backoff_resets_when_live(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-rb1", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	s.action = SCHED_ACTION_NONE;
+
+	/* Two failures: the second waits 40s. */
+	sched_atomic_store(&s.output_failure_event, 1);
+	scheduler_poll_once(&s);
+	sched_atomic_store(&s.output_failure_event, 1);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.output_retry_count, 2);
+	assert_true(s.output_retry_at >= time(NULL) + 40 - 2);
+
+	/* Going live resets the backoff. */
+	make_broadcast(&mock_broadcast, "bc-rb1", "live", now + 60, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.output_retry_count, 0);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_failure_schedules_retry(void **state)
 {
 	(void)state;
@@ -1404,6 +1443,8 @@ int main(void)
 		cmocka_unit_test(test_watchdog_give_up_status_persists),
 		cmocka_unit_test(test_watchdog_give_up_clears_on_new_broadcast),
 		cmocka_unit_test(test_last_event_survives_monitoring_poll),
+		cmocka_unit_test(test_output_retry_delay_backs_off),
+		cmocka_unit_test(test_output_retry_backoff_resets_when_live),
 		cmocka_unit_test(test_watchdog_disarms_when_live),
 		cmocka_unit_test(test_watchdog_resets_on_new_broadcast),
 		cmocka_unit_test(test_watchdog_skips_simulated),

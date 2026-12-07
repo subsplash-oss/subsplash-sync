@@ -45,8 +45,13 @@ extern "C" {
 /* Maximum watchdog restarts per broadcast before giving up. */
 #define SCHED_WATCHDOG_MAX_RESTARTS 3
 
-/* Delay before re-starting after the OBS output fails. */
-#define SCHED_OUTPUT_RETRY_SEC 20
+/*
+ * Delay before re-starting after the OBS output fails. The delay doubles
+ * after each failure up to the max, so an outage does not stack an OBS
+ * connect-failure dialog every few seconds.
+ */
+#define SCHED_OUTPUT_RETRY_SEC     20
+#define SCHED_OUTPUT_RETRY_MAX_SEC 120
 
 typedef struct {
 	subsplash_client_t api;
@@ -73,6 +78,7 @@ typedef struct {
 	/* Output retry: re-start after the OBS output fails. Poll-thread owned. */
 	bool output_retry_pending;
 	time_t output_retry_at;
+	int output_retry_count;
 
 	/* Manual stop guard and live state, owned by the poll thread. */
 	bool user_stopped;
@@ -135,6 +141,7 @@ void scheduler_note_output_failure(scheduler_t *scheduler);
 void scheduler_get_status(scheduler_t *scheduler, char *status, size_t status_len, char *next_broadcast,
 			  size_t next_broadcast_len, char *last_activity, size_t last_activity_len);
 int compute_poll_interval(const scheduler_t *scheduler);
+int compute_output_retry_delay(int retry_count);
 time_t scheduler_get_next_poll_epoch(scheduler_t *scheduler);
 
 #ifdef __cplusplus

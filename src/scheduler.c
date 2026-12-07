@@ -91,6 +91,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->watchdog_gave_up = false;
 	scheduler->output_retry_pending = false;
 	scheduler->output_retry_at = 0;
+	scheduler->output_retry_count = 0;
 	scheduler->user_stopped = false;
 	scheduler->broadcast_live = false;
 	sched_atomic_store(&scheduler->user_stop_event, 0);
@@ -168,6 +169,18 @@ void scheduler_note_output_failure(scheduler_t *scheduler)
 {
 	sched_atomic_store(&scheduler->output_failure_event, 1);
 	scheduler_wake(scheduler);
+}
+
+/* Output retry delay: 20s, 40s, 80s, then 120s for each later failure. */
+int compute_output_retry_delay(int retry_count)
+{
+	int delay = SCHED_OUTPUT_RETRY_SEC;
+
+	for (int i = 0; i < retry_count && delay < SCHED_OUTPUT_RETRY_MAX_SEC; i++)
+		delay *= 2;
+	if (delay > SCHED_OUTPUT_RETRY_MAX_SEC)
+		delay = SCHED_OUTPUT_RETRY_MAX_SEC;
+	return delay;
 }
 
 /* ------------------------------------------------------------------ */
@@ -481,9 +494,11 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 
 	if (sched_atomic_exchange(&scheduler->output_failure_event, 0)) {
 		if (!scheduler->user_stopped && scheduler->acted_started && !scheduler->acted_stopped) {
+			int delay = compute_output_retry_delay(scheduler->output_retry_count);
+			scheduler->output_retry_count++;
 			scheduler->output_retry_pending = true;
-			scheduler->output_retry_at = time(NULL) + SCHED_OUTPUT_RETRY_SEC;
-			obs_log(LOG_WARNING, "OBS output failed; retrying stream in %ds", SCHED_OUTPUT_RETRY_SEC);
+			scheduler->output_retry_at = time(NULL) + delay;
+			obs_log(LOG_WARNING, "OBS output failed; retrying stream in %ds", delay);
 			set_status(scheduler, "Output failed — retrying", NULL);
 			status_set = true;
 		}
@@ -648,6 +663,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		scheduler->watchdog_restarts = 0;
 		scheduler->watchdog_gave_up = false;
 		scheduler->output_retry_pending = false;
+		scheduler->output_retry_count = 0;
 		scheduler->user_stopped = false;
 		scheduler->broadcast_live = false;
 		snprintf(scheduler->acted_broadcast_id, sizeof(scheduler->acted_broadcast_id), "%s", broadcast.id);
@@ -688,6 +704,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		scheduler->watchdog_gave_up = false;
 		scheduler->broadcast_live = true;
 		scheduler->output_retry_pending = false;
+		scheduler->output_retry_count = 0;
 	} else {
 		scheduler->broadcast_live = false;
 	}
