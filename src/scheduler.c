@@ -569,6 +569,14 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 static void fire_output_retry(scheduler_t *scheduler)
 {
 	scheduler->output_retry_pending = false;
+
+	/*
+	 * The retried connection needs a full watchdog window before the
+	 * watchdog can restart it.
+	 */
+	if (scheduler->watchdog_deadline > 0 && !scheduler->watchdog_gave_up)
+		scheduler->watchdog_deadline = time(NULL) + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+
 	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 	obs_log(LOG_INFO, "Retrying stream start for broadcast %s", scheduler->acted_broadcast_id);
 	set_status(scheduler, "Retrying stream start", NULL);

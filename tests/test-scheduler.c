@@ -1299,6 +1299,41 @@ static void test_output_retry_signals_start(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_output_retry_extends_watchdog_window(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-rw", "scheduled", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	s.action = SCHED_ACTION_NONE;
+
+	/* A due retry and a past watchdog deadline in the same poll. */
+	s.output_retry_pending = true;
+	s.output_retry_at = time(NULL) - 1;
+	s.watchdog_deadline = time(NULL) - 1;
+	s.watchdog_restarts = 0;
+	s.watchdog_gave_up = false;
+
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+	assert_true(s.watchdog_deadline >= time(NULL) + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC - 2);
+	assert_int_equal(s.watchdog_restarts, 0);
+
+	/* The next poll is before the new deadline, so no RESTART. */
+	s.action = SCHED_ACTION_NONE;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_retry_stops_when_live(void **state)
 {
 	(void)state;
@@ -1757,6 +1792,7 @@ int main(void)
 		cmocka_unit_test(test_poll_interval_output_retry_past_due),
 		cmocka_unit_test(test_poll_interval_clamps_to_watchdog),
 		cmocka_unit_test(test_output_retry_signals_start),
+		cmocka_unit_test(test_output_retry_extends_watchdog_window),
 		cmocka_unit_test(test_output_retry_stops_when_live),
 		cmocka_unit_test(test_output_retry_stops_after_end),
 		cmocka_unit_test(test_output_retry_ignored_when_not_started),
