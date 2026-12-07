@@ -24,6 +24,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QMainWindow>
 #include <QByteArray>
 #include <QString>
+#include <atomic>
 #include "credential-store.hpp"
 #include "plugin-support.h"
 #include "scheduler-panel.hpp"
@@ -56,7 +57,7 @@ static QTimer *g_action_timer = nullptr;
  * stream while the old thread is still tearing down causes a crash
  * inside obs-outputs (null-pointer memmove in the connect thread).
  */
-static bool g_restart_pending = false;
+static std::atomic<bool> g_restart_pending{false};
 static bool g_restart_stream_fully_stopped = false;
 static time_t g_restart_stop_time = 0;
 
@@ -64,10 +65,13 @@ static time_t g_restart_stop_time = 0;
  * Set when Sync calls obs_frontend_streaming_stop() for a STOP action, so
  * the output-stop callback does not mistake that stop for a user stop.
  */
-static bool g_sync_stop_requested = false;
+static std::atomic<bool> g_sync_stop_requested{false};
 static time_t g_sync_stop_time = 0;
 
-/* Streaming output whose "stop" signal reports the output stop code. */
+/*
+ * Streaming output whose "stop" signal reports the output stop code. The
+ * pointer holds one reference from obs_frontend_get_streaming_output().
+ */
 static obs_output_t *g_stream_output = nullptr;
 
 /*
@@ -87,7 +91,7 @@ static void on_output_stop(void *data, calldata_t *cd)
 	if (g_restart_pending)
 		return;
 
-	if (g_sync_stop_requested || g_scheduler.acted_stopped) {
+	if (g_sync_stop_requested) {
 		g_sync_stop_requested = false;
 		return;
 	}
@@ -101,12 +105,27 @@ static void on_output_stop(void *data, calldata_t *cd)
 	}
 }
 
-static void connect_output_signals(void)
-{
-	if (g_stream_output)
-		return;
+/*
+ * Bind the "stop" signal to the current streaming output. OBS creates the
+ * output lazily in SetupStreaming and replaces it when the output type
+ * changes, so rebind before each start. obs_frontend_get_streaming_output()
+ * returns a new reference; keep it while bound and release it on rebind or
+ * teardown.
+ */
+static void disconnect_output_signals(void);
 
+static void rebind_output_signals(void)
+{
 	obs_output_t *output = obs_frontend_get_streaming_output();
+
+	if (output == g_stream_output) {
+		if (output)
+			obs_output_release(output);
+		return;
+	}
+
+	disconnect_output_signals();
+
 	if (!output)
 		return;
 
@@ -122,6 +141,7 @@ static void disconnect_output_signals(void)
 
 	signal_handler_t *handler = obs_output_get_signal_handler(g_stream_output);
 	signal_handler_disconnect(handler, "stop", on_output_stop, nullptr);
+	obs_output_release(g_stream_output);
 	g_stream_output = nullptr;
 }
 
@@ -321,6 +341,13 @@ static void on_frontend_event(enum obs_frontend_event event, void *)
 		obs_log(LOG_INFO, "Stream fully stopped, restart delay begins now");
 	}
 
+	/* Rebind before the output starts. OBS creates the output lazily in
+	 * SetupStreaming and replaces it when the output type changes. */
+	if (event == OBS_FRONTEND_EVENT_STREAMING_STARTING) {
+		rebind_output_signals();
+		return;
+	}
+
 	/* Persist the final dock layout on shutdown. The frontend API and main
 	 * window are still valid during the EXIT event. */
 	if (event == OBS_FRONTEND_EVENT_EXIT) {
@@ -334,8 +361,9 @@ static void on_frontend_event(enum obs_frontend_event event, void *)
 	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		return;
 
-	/* The streaming output exists once the frontend has loaded. */
-	connect_output_signals();
+	/* Bind now if the output already exists; STREAMING_STARTING rebinds
+	 * after OBS creates or replaces it. */
+	rebind_output_signals();
 
 	/* Auto-start the scheduler (if it was enabled last session) BEFORE building
 	 * the panel. The panel's LoadSettings() only runs a startup connection probe
@@ -391,9 +419,9 @@ bool obs_module_load(void)
 
 	obs_frontend_add_event_callback(on_frontend_event, NULL);
 
-	/* Connect now when the frontend is already up; otherwise the
-	 * FINISHED_LOADING handler connects once the output exists. */
-	connect_output_signals();
+	/* Bind now when the frontend is already up; otherwise the
+	 * FINISHED_LOADING and STREAMING_STARTING handlers bind later. */
+	rebind_output_signals();
 
 	/* Create a 1-second timer on the main thread to drain actions.
 	   This ensures obs_frontend_streaming_start/stop are always called

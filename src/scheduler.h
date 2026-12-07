@@ -68,6 +68,7 @@ typedef struct {
 	 */
 	time_t watchdog_deadline;
 	int watchdog_restarts;
+	bool watchdog_gave_up;
 
 	/* Output retry: re-start after the OBS output fails. Poll-thread owned. */
 	bool output_retry_pending;

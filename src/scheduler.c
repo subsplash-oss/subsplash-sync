@@ -88,6 +88,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->first_poll_done = 0;
 	scheduler->watchdog_deadline = 0;
 	scheduler->watchdog_restarts = 0;
+	scheduler->watchdog_gave_up = false;
 	scheduler->output_retry_pending = false;
 	scheduler->output_retry_at = 0;
 	scheduler->user_stopped = false;
@@ -381,6 +382,7 @@ static void check_cached_stop(scheduler_t *scheduler, time_t now)
 			scheduler->acted_broadcast_id);
 		sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 		scheduler->acted_stopped = true;
+		scheduler->watchdog_gave_up = false;
 		scheduler->output_retry_pending = false;
 	}
 }
@@ -444,6 +446,7 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 			scheduler->user_stopped = true;
 			scheduler->acted_stopped = true;
 			scheduler->watchdog_deadline = 0;
+			scheduler->watchdog_gave_up = false;
 			scheduler->output_retry_pending = false;
 			obs_log(LOG_INFO, "User stopped the stream; watchdog and retry disabled for broadcast %s",
 				scheduler->acted_broadcast_id);
@@ -538,6 +541,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 						tracked.status);
 					sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 					scheduler->acted_stopped = true;
+					scheduler->watchdog_gave_up = false;
 					scheduler->output_retry_pending = false;
 				}
 			} else if (by_id_result == SUBSPLASH_FETCH_NOT_FOUND && scheduler->acted_started) {
@@ -552,6 +556,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 					scheduler->acted_broadcast_id);
 				sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 				scheduler->acted_stopped = true;
+				scheduler->watchdog_gave_up = false;
 				scheduler->output_retry_pending = false;
 			}
 
@@ -617,6 +622,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		scheduler->acted_stopped = false;
 		scheduler->watchdog_deadline = 0;
 		scheduler->watchdog_restarts = 0;
+		scheduler->watchdog_gave_up = false;
 		scheduler->output_retry_pending = false;
 		scheduler->user_stopped = false;
 		scheduler->broadcast_live = false;
@@ -655,6 +661,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			obs_log(LOG_INFO, "Broadcast %s is live; watchdog disarmed", broadcast.id);
 		scheduler->watchdog_deadline = 0;
 		scheduler->watchdog_restarts = 0;
+		scheduler->watchdog_gave_up = false;
 		scheduler->broadcast_live = true;
 		scheduler->output_retry_pending = false;
 	} else {
@@ -671,6 +678,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 		}
 		scheduler->acted_stopped = true;
+		scheduler->watchdog_gave_up = false;
 		scheduler->output_retry_pending = false;
 	}
 
@@ -714,6 +722,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			obs_log(LOG_INFO, "Signaling STOP for broadcast %s (end time reached)", broadcast.id);
 		}
 		scheduler->acted_stopped = true;
+		scheduler->watchdog_gave_up = false;
 		scheduler->output_retry_pending = false;
 	}
 
@@ -741,12 +750,20 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 
 	if (watchdog_give_up_due(scheduler, is_scheduled, broadcast.simulated_live, now)) {
 		scheduler->watchdog_deadline = 0;
+		scheduler->watchdog_gave_up = true;
 		obs_log(LOG_WARNING, "Broadcast %s did not go live after %d restarts; giving up", broadcast.id,
 			SCHED_WATCHDOG_MAX_RESTARTS);
 		set_status(scheduler, "Stream did not go live", broadcast_info);
 		return;
 	}
 
-	if (!event_status)
+	/*
+	 * Keep the give-up status visible until the broadcast goes live, a
+	 * new broadcast is tracked, or the stream stops.
+	 */
+	if (scheduler->watchdog_gave_up) {
+		set_status(scheduler, "Stream did not go live", broadcast_info);
+	} else if (!event_status) {
 		set_status(scheduler, "Monitoring", broadcast_info);
+	}
 }

@@ -965,6 +965,75 @@ static void test_watchdog_disarms_when_live(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_watchdog_give_up_status_persists(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-w10", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	s.action = SCHED_ACTION_NONE;
+
+	/* Drive the watchdog to the cap, then past the last deadline. */
+	for (int i = 0; i < SCHED_WATCHDOG_MAX_RESTARTS; i++) {
+		s.watchdog_deadline = time(NULL) - 1;
+		scheduler_poll_once(&s);
+		s.action = SCHED_ACTION_NONE;
+	}
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_string_equal(s.status_text, "Stream did not go live");
+	assert_true(s.watchdog_gave_up);
+
+	/* The next poll must keep the failure status, not "Monitoring". */
+	scheduler_poll_once(&s);
+	assert_string_equal(s.status_text, "Stream did not go live");
+	assert_true(strstr(s.last_activity, "Stream did not go live") != NULL);
+
+	/* A live broadcast clears the failure status. */
+	make_broadcast(&mock_broadcast, "bc-w10", "live", now + 60, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_false(s.watchdog_gave_up);
+	assert_string_equal(s.status_text, "Monitoring");
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_give_up_clears_on_new_broadcast(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-w11", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	s.action = SCHED_ACTION_NONE;
+
+	for (int i = 0; i < SCHED_WATCHDOG_MAX_RESTARTS; i++) {
+		s.watchdog_deadline = time(NULL) - 1;
+		scheduler_poll_once(&s);
+		s.action = SCHED_ACTION_NONE;
+	}
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_true(s.watchdog_gave_up);
+
+	/* A new broadcast id resets the failure status. */
+	make_broadcast(&mock_broadcast, "bc-w12", "scheduled", now + 600, now + 7200, false);
+	scheduler_poll_once(&s);
+	assert_false(s.watchdog_gave_up);
+	assert_string_equal(s.acted_broadcast_id, "bc-w12");
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_watchdog_resets_on_new_broadcast(void **state)
 {
 	(void)state;
@@ -1296,6 +1365,8 @@ int main(void)
 		cmocka_unit_test(test_watchdog_deadline_uses_now_when_start_passed),
 		cmocka_unit_test(test_watchdog_restarts_when_not_live),
 		cmocka_unit_test(test_watchdog_caps_at_three_restarts),
+		cmocka_unit_test(test_watchdog_give_up_status_persists),
+		cmocka_unit_test(test_watchdog_give_up_clears_on_new_broadcast),
 		cmocka_unit_test(test_watchdog_disarms_when_live),
 		cmocka_unit_test(test_watchdog_resets_on_new_broadcast),
 		cmocka_unit_test(test_watchdog_skips_simulated),
