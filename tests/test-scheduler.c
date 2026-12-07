@@ -2080,6 +2080,64 @@ static void test_retry_after_cached_stop_keeps_stop(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_runner_sync_off_cancels_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_RESTART;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_true(sched_runner_on_streaming_stopped(&r, 1002));
+
+	/* Sync is turned off during the restart delay. */
+	s.running = false;
+	assert_int_equal(sched_runner_tick(&r, &s, 1003, false), SCHED_RUNNER_NONE);
+	assert_false(r.restart_pending);
+	assert_false(r.restart_stream_fully_stopped);
+	assert_false(r.sync_stop_requested);
+
+	/* Sync is turned on again after the delay: no start. */
+	s.running = true;
+	assert_int_equal(sched_runner_tick(&r, &s, 1002 + SCHED_RESTART_DELAY_SEC + 5, false), SCHED_RUNNER_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+/* Wait until the scheduler thread has finished its first poll and waits. */
+static void wait_for_poll_thread(scheduler_t *s)
+{
+	struct timespec pause = {0, 20 * 1000 * 1000};
+
+	while (!sched_atomic_load(&s->first_poll_done) || scheduler_get_next_poll_epoch(s) == 0)
+		nanosleep(&pause, NULL);
+	nanosleep(&pause, NULL);
+}
+
+static void test_scheduler_start_clears_queued_action(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	assert_true(scheduler_start(&s));
+	wait_for_poll_thread(&s);
+
+	/* A START queued when Sync is turned off must not survive a restart. */
+	sched_atomic_store(&s.action, SCHED_ACTION_START);
+	scheduler_stop(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+
+	assert_true(scheduler_start(&s));
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_NONE);
+	wait_for_poll_thread(&s);
+	scheduler_stop(&s);
+
+	destroy_test_scheduler(&s);
+}
+
 /* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
@@ -2185,6 +2243,8 @@ int main(void)
 		cmocka_unit_test(test_watchdog_no_restart_near_stop_time),
 		cmocka_unit_test(test_watchdog_restarts_when_stop_is_far),
 		cmocka_unit_test(test_retry_after_cached_stop_keeps_stop),
+		cmocka_unit_test(test_runner_sync_off_cancels_restart),
+		cmocka_unit_test(test_scheduler_start_clears_queued_action),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

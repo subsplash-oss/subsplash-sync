@@ -76,6 +76,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	if (scheduler->running)
 		return true;
 
+	sched_atomic_store(&scheduler->action, SCHED_ACTION_NONE);
 	scheduler->stop_requested = false;
 	scheduler->running = true;
 	scheduler->acted_started = false;
@@ -946,7 +947,9 @@ static void runner_clear_restart(sched_runner_t *runner)
 
 sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active)
 {
+	/* Turning Sync off cancels a restart and forgets a Sync stop. */
 	if (!scheduler->running) {
+		runner_clear_restart(runner);
 		sched_atomic_store(&runner->sync_stop_requested, 0);
 		return SCHED_RUNNER_NONE;
 	}
