@@ -362,7 +362,8 @@ static void on_frontend_event(enum obs_frontend_event event, void *)
 		return;
 
 	/* Bind now if the output already exists; STREAMING_STARTING rebinds
-	 * after OBS creates or replaces it. */
+	 * after OBS creates or replaces it. Do not bind from obs_module_load():
+	 * the frontend API is not ready there, and the call crashes OBS. */
 	rebind_output_signals();
 
 	/* Auto-start the scheduler (if it was enabled last session) BEFORE building
@@ -418,10 +419,6 @@ bool obs_module_load(void)
 	}
 
 	obs_frontend_add_event_callback(on_frontend_event, NULL);
-
-	/* Bind now when the frontend is already up; otherwise the
-	 * FINISHED_LOADING and STREAMING_STARTING handlers bind later. */
-	rebind_output_signals();
 
 	/* Create a 1-second timer on the main thread to drain actions.
 	   This ensures obs_frontend_streaming_start/stop are always called
