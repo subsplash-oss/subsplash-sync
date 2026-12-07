@@ -363,6 +363,30 @@ static void set_status(scheduler_t *scheduler, const char *status, const char *b
 	pthread_mutex_unlock(&scheduler->lock);
 }
 
+/*
+ * Update the status line without replacing Last Event, so a restart,
+ * retry, or stop stays visible across routine polls. Last Event is still
+ * set when it is empty.
+ */
+static void set_status_keep_activity(scheduler_t *scheduler, const char *status, const char *broadcast_info)
+{
+	pthread_mutex_lock(&scheduler->lock);
+	bool has_activity = scheduler->last_activity[0] != '\0';
+	pthread_mutex_unlock(&scheduler->lock);
+
+	if (!has_activity) {
+		set_status(scheduler, status, broadcast_info);
+		return;
+	}
+
+	pthread_mutex_lock(&scheduler->lock);
+	snprintf(scheduler->status_text, sizeof(scheduler->status_text), "%s", status);
+	if (broadcast_info) {
+		snprintf(scheduler->next_broadcast_info, sizeof(scheduler->next_broadcast_info), "%s", broadcast_info);
+	}
+	pthread_mutex_unlock(&scheduler->lock);
+}
+
 /* ------------------------------------------------------------------ */
 /* Check the cached end time as a safety net when the API might be    */
 /* unreachable or the broadcast has dropped from list results.        */
@@ -762,8 +786,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	 * new broadcast is tracked, or the stream stops.
 	 */
 	if (scheduler->watchdog_gave_up) {
-		set_status(scheduler, "Stream did not go live", broadcast_info);
+		set_status_keep_activity(scheduler, "Stream did not go live", broadcast_info);
 	} else if (!event_status) {
-		set_status(scheduler, "Monitoring", broadcast_info);
+		set_status_keep_activity(scheduler, "Monitoring", broadcast_info);
 	}
 }

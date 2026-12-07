@@ -1112,6 +1112,42 @@ static void test_watchdog_skips_after_user_stop(void **state)
 /* Output retry tests                                                 */
 /* ================================================================== */
 
+static void test_last_event_survives_monitoring_poll(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-le1", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_string_equal(s.status_text, "Monitoring");
+	assert_true(strstr(s.last_activity, "Monitoring") != NULL);
+	s.action = SCHED_ACTION_NONE;
+
+	/* A watchdog restart sets Last Event. */
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_RESTART);
+	s.action = SCHED_ACTION_NONE;
+
+	/* A routine poll updates the status line but keeps Last Event. */
+	scheduler_poll_once(&s);
+	assert_string_equal(s.status_text, "Monitoring");
+	assert_true(strstr(s.last_activity, "Restarting") != NULL);
+
+	/* An output failure replaces Last Event, and it also survives. */
+	sched_atomic_store(&s.output_failure_event, 1);
+	scheduler_poll_once(&s);
+	scheduler_poll_once(&s);
+	assert_string_equal(s.status_text, "Monitoring");
+	assert_true(strstr(s.last_activity, "Output failed") != NULL);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_failure_schedules_retry(void **state)
 {
 	(void)state;
@@ -1367,6 +1403,7 @@ int main(void)
 		cmocka_unit_test(test_watchdog_caps_at_three_restarts),
 		cmocka_unit_test(test_watchdog_give_up_status_persists),
 		cmocka_unit_test(test_watchdog_give_up_clears_on_new_broadcast),
+		cmocka_unit_test(test_last_event_survives_monitoring_poll),
 		cmocka_unit_test(test_watchdog_disarms_when_live),
 		cmocka_unit_test(test_watchdog_resets_on_new_broadcast),
 		cmocka_unit_test(test_watchdog_skips_simulated),
