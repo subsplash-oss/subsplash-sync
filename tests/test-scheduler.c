@@ -1081,6 +1081,40 @@ static void test_output_retry_due_after_delay(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_poll_interval_clamps_to_output_retry(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	/* A pending retry 20s out must pull the idle interval down to 20s. */
+	s.acted_started = true;
+	s.output_retry_pending = true;
+	s.output_retry_at = time(NULL) + SCHED_OUTPUT_RETRY_SEC;
+
+	int interval = compute_poll_interval(&s);
+	assert_true(interval >= SCHED_OUTPUT_RETRY_SEC - 2 && interval <= SCHED_OUTPUT_RETRY_SEC);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_poll_interval_output_retry_past_due(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	/* A retry already due must wake the loop promptly. */
+	s.acted_started = true;
+	s.output_retry_pending = true;
+	s.output_retry_at = time(NULL) - 1;
+
+	int interval = compute_poll_interval(&s);
+	assert_int_equal(interval, 1);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_retry_signals_start(void **state)
 {
 	(void)state;
@@ -1269,6 +1303,8 @@ int main(void)
 		/* output retry */
 		cmocka_unit_test(test_output_failure_schedules_retry),
 		cmocka_unit_test(test_output_retry_due_after_delay),
+		cmocka_unit_test(test_poll_interval_clamps_to_output_retry),
+		cmocka_unit_test(test_poll_interval_output_retry_past_due),
 		cmocka_unit_test(test_output_retry_signals_start),
 		cmocka_unit_test(test_output_retry_stops_when_live),
 		cmocka_unit_test(test_output_retry_stops_after_end),
