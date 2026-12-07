@@ -165,13 +165,11 @@ bool scheduler_user_stop_latched(scheduler_t *scheduler)
 }
 
 /*
- * Classify an OBS output stop. A stop during a restart, or one Sync
- * requested, is not a user stop.
+ * Classify an OBS output stop. A stop Sync requested is not a user stop.
+ * Any other stop is a user stop on success and a failure otherwise.
  */
-sched_output_stop_t scheduler_classify_output_stop(bool restart_pending, bool sync_stop_requested, bool output_success)
+sched_output_stop_t scheduler_classify_output_stop(bool sync_stop_requested, bool output_success)
 {
-	if (restart_pending)
-		return SCHED_OUTPUT_STOP_IGNORE;
 	if (sync_stop_requested)
 		return SCHED_OUTPUT_STOP_SYNC;
 	if (output_success)

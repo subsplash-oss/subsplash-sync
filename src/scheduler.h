@@ -155,7 +155,7 @@ void scheduler_wake(scheduler_t *scheduler);
 void scheduler_note_user_stop(scheduler_t *scheduler);
 void scheduler_note_output_failure(scheduler_t *scheduler);
 bool scheduler_user_stop_latched(scheduler_t *scheduler);
-sched_output_stop_t scheduler_classify_output_stop(bool restart_pending, bool sync_stop_requested, bool output_success);
+sched_output_stop_t scheduler_classify_output_stop(bool sync_stop_requested, bool output_success);
 void scheduler_get_status(scheduler_t *scheduler, char *status, size_t status_len, char *next_broadcast,
 			  size_t next_broadcast_len, char *last_activity, size_t last_activity_len);
 int compute_poll_interval(const scheduler_t *scheduler);

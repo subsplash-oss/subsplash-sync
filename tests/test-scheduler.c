@@ -1644,18 +1644,49 @@ static void test_user_stop_before_start_clears_latch(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_user_stop_with_restart_pending_cancels_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-u2", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_true(s.acted_started);
+	s.action = SCHED_ACTION_RESTART;
+
+	/* The user stops the stream while the restart is pending. */
+	scheduler_note_user_stop(&s);
+	assert_true(scheduler_user_stop_latched(&s));
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	/* The poll records the user stop for the tracked broadcast. */
+	scheduler_poll_once(&s);
+	assert_true(s.user_stopped);
+	assert_true(s.acted_stopped);
+	assert_int_equal(s.watchdog_deadline, 0);
+	assert_false(s.output_retry_pending);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_stop_classification(void **state)
 {
 	(void)state;
 
-	/* A stop during a restart is not a user stop. */
-	assert_int_equal(scheduler_classify_output_stop(true, false, true), SCHED_OUTPUT_STOP_IGNORE);
-	assert_int_equal(scheduler_classify_output_stop(true, true, true), SCHED_OUTPUT_STOP_IGNORE);
-	/* A stop Sync requested is not a user stop. */
-	assert_int_equal(scheduler_classify_output_stop(false, true, true), SCHED_OUTPUT_STOP_SYNC);
+	/*
+	 * A stop Sync requested is SYNC. Classification no longer depends on
+	 * whether a restart is pending.
+	 */
+	assert_int_equal(scheduler_classify_output_stop(true, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_int_equal(scheduler_classify_output_stop(true, false), SCHED_OUTPUT_STOP_SYNC);
 	/* A successful stop is a user stop; a failed one schedules a retry. */
-	assert_int_equal(scheduler_classify_output_stop(false, false, true), SCHED_OUTPUT_STOP_USER);
-	assert_int_equal(scheduler_classify_output_stop(false, false, false), SCHED_OUTPUT_STOP_FAILURE);
+	assert_int_equal(scheduler_classify_output_stop(false, true), SCHED_OUTPUT_STOP_USER);
+	assert_int_equal(scheduler_classify_output_stop(false, false), SCHED_OUTPUT_STOP_FAILURE);
 }
 
 /* ================================================================== */
@@ -1740,6 +1771,7 @@ int main(void)
 		cmocka_unit_test(test_user_stop_disables_watchdog_and_retry),
 		cmocka_unit_test(test_user_stop_ignored_when_not_started),
 		cmocka_unit_test(test_user_stop_cancels_queued_restart),
+		cmocka_unit_test(test_user_stop_with_restart_pending_cancels_restart),
 		cmocka_unit_test(test_user_stop_cancels_queued_start),
 		cmocka_unit_test(test_user_stop_does_not_suppress_stop),
 		cmocka_unit_test(test_user_stop_latch_clears_on_new_broadcast),

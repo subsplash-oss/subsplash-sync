@@ -78,7 +78,8 @@ static obs_output_t *g_stream_output = nullptr;
  * OBS reports the output stop code on the streaming output's "stop"
  * signal. A stop Sync requested (STOP or RESTART) is not a user stop and
  * must not trigger a retry. Any other stop with a failure code schedules
- * an output retry; a successful one is a user stop.
+ * an output retry, unless a restart is already pending; a successful one
+ * is a user stop.
  */
 static void on_output_stop(void *data, calldata_t *cd)
 {
@@ -88,8 +89,7 @@ static void on_output_stop(void *data, calldata_t *cd)
 	if (!g_scheduler.running)
 		return;
 
-	sched_output_stop_t kind =
-		scheduler_classify_output_stop(g_restart_pending, g_sync_stop_requested, code == OBS_OUTPUT_SUCCESS);
+	sched_output_stop_t kind = scheduler_classify_output_stop(g_sync_stop_requested, code == OBS_OUTPUT_SUCCESS);
 
 	if (kind == SCHED_OUTPUT_STOP_IGNORE)
 		return;
@@ -102,6 +102,13 @@ static void on_output_stop(void *data, calldata_t *cd)
 	if (kind == SCHED_OUTPUT_STOP_USER) {
 		obs_log(LOG_INFO, "Stream stopped by user; watchdog and retry disabled");
 		scheduler_note_user_stop(&g_scheduler);
+	} else if (g_restart_pending) {
+		/*
+		 * The restart already starts the stream again, so a failure
+		 * during the restart delay must not schedule an output retry.
+		 */
+		obs_log(LOG_INFO, "OBS output stopped with error code %d during restart; restart already scheduled",
+			code);
 	} else {
 		obs_log(LOG_WARNING, "OBS output stopped with error code %d; scheduling retry", code);
 		scheduler_note_output_failure(&g_scheduler);
@@ -273,6 +280,8 @@ static void on_action_tick()
 		g_restart_stop_time = time(NULL);
 		if (obs_frontend_streaming_active()) {
 			g_restart_stream_fully_stopped = false;
+			g_sync_stop_requested = true;
+			g_sync_stop_time = time(NULL);
 			obs_frontend_streaming_stop();
 		} else {
 			/* The output already stopped (for example after a failed
