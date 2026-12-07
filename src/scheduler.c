@@ -499,7 +499,10 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 			scheduler->output_retry_pending = true;
 			scheduler->output_retry_at = time(NULL) + delay;
 			obs_log(LOG_WARNING, "OBS output failed; retrying stream in %ds", delay);
-			set_status(scheduler, "Output failed — retrying", NULL);
+			char retry_status[96];
+			snprintf(retry_status, sizeof(retry_status),
+				 "Output failed — retrying in %ds (turn off Sync to cancel)", delay);
+			set_status(scheduler, retry_status, NULL);
 			status_set = true;
 		}
 	}

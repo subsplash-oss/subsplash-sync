@@ -1178,6 +1178,7 @@ static void test_output_retry_backoff_resets_when_live(void **state)
 	scheduler_poll_once(&s);
 	assert_int_equal(s.output_retry_count, 2);
 	assert_true(s.output_retry_at >= time(NULL) + 40 - 2);
+	assert_true(strstr(s.last_activity, "retrying in 40s (turn off Sync to cancel)") != NULL);
 
 	/* Going live resets the backoff. */
 	make_broadcast(&mock_broadcast, "bc-rb1", "live", now + 60, now + 3600, false);
