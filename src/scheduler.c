@@ -90,6 +90,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->watchdog_deadline = 0;
 	scheduler->watchdog_restarts = 0;
 	scheduler->watchdog_gave_up = false;
+	scheduler->transition_restart = false;
 	scheduler->output_retry_pending = false;
 	scheduler->output_retry_at = 0;
 	scheduler->output_retry_count = 0;
@@ -736,6 +737,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 
 	/* Track a new broadcast when the ID changes. */
 	if (strcmp(scheduler->acted_broadcast_id, broadcast.id) != 0) {
+		bool transition = false;
+
 		/* A new broadcast clears the user-stop latch. */
 		sched_atomic_store(&scheduler->user_stop_latched, 0);
 
@@ -765,6 +768,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 					"signaling RESTART",
 					scheduler->acted_broadcast_id, broadcast.id);
 				sched_atomic_exchange(&scheduler->action, SCHED_ACTION_RESTART);
+				transition = true;
 			} else {
 				/*
 				 * Previous broadcast ended; next broadcast is not
@@ -788,6 +792,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		scheduler->watchdog_deadline = 0;
 		scheduler->watchdog_restarts = 0;
 		scheduler->watchdog_gave_up = false;
+		scheduler->transition_restart = transition;
 		scheduler->output_retry_pending = false;
 		scheduler->output_retry_count = 0;
 		scheduler->user_stopped = false;
@@ -865,9 +870,12 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			obs_log(LOG_INFO, "Signaling START for broadcast %s", broadcast.id);
 			if (!is_live) {
 				time_t arm_from = now > broadcast.start_epoch ? now : broadcast.start_epoch;
+				if (scheduler->transition_restart)
+					arm_from += SCHED_RESTART_DELAY_SEC;
 				scheduler->watchdog_deadline = arm_from + SCHED_WATCHDOG_SEC;
 				scheduler->watchdog_restarts = 0;
 			}
+			scheduler->transition_restart = false;
 		}
 		scheduler->acted_started = true;
 	}

@@ -100,6 +100,13 @@ typedef struct {
 	int watchdog_restarts;
 	bool watchdog_gave_up;
 
+	/*
+	 * Set when a broadcast transition signals RESTART, and cleared when
+	 * the START for the new broadcast is signaled. That stream starts
+	 * after the restart delay, so its watchdog window includes the delay.
+	 */
+	bool transition_restart;
+
 	/* Output retry: re-start after the OBS output fails. Poll-thread owned. */
 	bool output_retry_pending;
 	time_t output_retry_at;

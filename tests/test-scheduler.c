@@ -2191,6 +2191,62 @@ static void test_poll_interval_retry_holds_watchdog(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_watchdog_window_after_transition_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-t1", "live", now - 3600, now + 60, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_true(s.acted_started);
+	s.action = SCHED_ACTION_NONE;
+
+	/* The next broadcast starts now: a transition RESTART. */
+	make_broadcast(&mock_broadcast, "bc-t2", "scheduled", now - 10, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_RESTART);
+	assert_true(s.transition_restart);
+	s.action = SCHED_ACTION_NONE;
+
+	/* The START for the new broadcast waits out the restart delay too. */
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	time_t armed = time(NULL);
+	assert_true(s.watchdog_deadline >= now + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+	assert_true(s.watchdog_deadline <= armed + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+	assert_false(s.transition_restart);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_window_without_transition(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	/* A broadcast that replaces one Sync never started gets 90s. */
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-t3", "scheduled", now + 600, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_false(s.acted_started);
+
+	make_broadcast(&mock_broadcast, "bc-t4", "scheduled", now - 10, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.transition_restart);
+	assert_true(s.watchdog_deadline >= now + SCHED_WATCHDOG_SEC);
+	assert_true(s.watchdog_deadline <= time(NULL) + SCHED_WATCHDOG_SEC);
+
+	destroy_test_scheduler(&s);
+}
+
 /* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
@@ -2300,6 +2356,8 @@ int main(void)
 		cmocka_unit_test(test_scheduler_start_clears_queued_action),
 		cmocka_unit_test(test_watchdog_waits_for_output_retry),
 		cmocka_unit_test(test_poll_interval_retry_holds_watchdog),
+		cmocka_unit_test(test_watchdog_window_after_transition_restart),
+		cmocka_unit_test(test_watchdog_window_without_transition),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
