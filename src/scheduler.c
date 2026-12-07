@@ -912,3 +912,119 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		set_status_keep_activity(scheduler, "Monitoring", broadcast_info);
 	}
 }
+
+/* ------------------------------------------------------------------ */
+/* Action runner (UI thread, except sched_runner_on_output_stop)      */
+/* ------------------------------------------------------------------ */
+
+void sched_runner_init(sched_runner_t *runner)
+{
+	memset(runner, 0, sizeof(*runner));
+}
+
+static void runner_request_sync_stop(sched_runner_t *runner, time_t now)
+{
+	runner->sync_stop_time = now;
+	sched_atomic_store(&runner->sync_stop_requested, 1);
+}
+
+static void runner_clear_restart(sched_runner_t *runner)
+{
+	sched_atomic_store(&runner->restart_pending, 0);
+	runner->restart_stream_fully_stopped = false;
+}
+
+sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active)
+{
+	if (!scheduler->running) {
+		sched_atomic_store(&runner->sync_stop_requested, 0);
+		return SCHED_RUNNER_NONE;
+	}
+
+	/*
+	 * A user stop cancels any queued start or restart and any restart
+	 * delay for the current broadcast.
+	 */
+	if (scheduler_user_stop_latched(scheduler))
+		runner_clear_restart(runner);
+
+	/* A stop that never produced a stop signal (the stream was already
+	 * stopped) must not swallow a later user stop. */
+	if (sched_atomic_load(&runner->sync_stop_requested) && !streaming_active && (now - runner->sync_stop_time) > 10)
+		sched_atomic_store(&runner->sync_stop_requested, 0);
+
+	if (sched_atomic_load(&runner->restart_pending)) {
+		if (!runner->restart_stream_fully_stopped)
+			return SCHED_RUNNER_NONE;
+		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
+			return SCHED_RUNNER_NONE;
+
+		runner_clear_restart(runner);
+		scheduler_consume_action(scheduler);
+		return SCHED_RUNNER_START_AFTER_RESTART;
+	}
+
+	long action = scheduler_consume_action(scheduler);
+	if (action == SCHED_ACTION_START)
+		return SCHED_RUNNER_START;
+
+	if (action == SCHED_ACTION_STOP) {
+		runner_request_sync_stop(runner, now);
+		return SCHED_RUNNER_STOP;
+	}
+
+	if (action == SCHED_ACTION_RESTART) {
+		runner->restart_stop_time = now;
+		sched_atomic_store(&runner->restart_pending, 1);
+		if (streaming_active) {
+			runner->restart_stream_fully_stopped = false;
+			runner_request_sync_stop(runner, now);
+			return SCHED_RUNNER_STOP_FOR_RESTART;
+		}
+		/* The output already stopped (for example after a failed start),
+		 * so no STREAMING_STOPPED event will arrive. */
+		runner->restart_stream_fully_stopped = true;
+		return SCHED_RUNNER_RESTART_WAIT;
+	}
+
+	return SCHED_RUNNER_NONE;
+}
+
+/*
+ * Handle OBS_FRONTEND_EVENT_STREAMING_STOPPED. Returns true when the event
+ * starts the restart delay.
+ */
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now)
+{
+	if (!sched_atomic_load(&runner->restart_pending))
+		return false;
+
+	runner->restart_stream_fully_stopped = true;
+	runner->restart_stop_time = now;
+	return true;
+}
+
+/*
+ * Handle an OBS output stop. Runs on the OBS output thread. A stop Sync
+ * requested (STOP or RESTART) is not a user stop and schedules no retry.
+ * A successful stop is a user stop. A failure schedules an output retry,
+ * unless a restart is pending, because the restart starts the stream.
+ */
+sched_output_stop_t sched_runner_on_output_stop(sched_runner_t *runner, scheduler_t *scheduler, bool output_success)
+{
+	if (!scheduler->running)
+		return SCHED_OUTPUT_STOP_IGNORE;
+
+	bool sync_stop = sched_atomic_exchange(&runner->sync_stop_requested, 0) != 0;
+	sched_output_stop_t kind = scheduler_classify_output_stop(sync_stop, output_success);
+
+	if (kind == SCHED_OUTPUT_STOP_USER) {
+		scheduler_note_user_stop(scheduler);
+	} else if (kind == SCHED_OUTPUT_STOP_FAILURE) {
+		if (sched_atomic_load(&runner->restart_pending))
+			return SCHED_OUTPUT_STOP_FAILURE_IN_RESTART;
+		scheduler_note_output_failure(scheduler);
+	}
+
+	return kind;
+}

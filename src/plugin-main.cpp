@@ -24,7 +24,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QMainWindow>
 #include <QByteArray>
 #include <QString>
-#include <atomic>
 #include "credential-store.hpp"
 #include "plugin-support.h"
 #include "scheduler-panel.hpp"
@@ -48,25 +47,8 @@ bool g_scheduler_enabled = false;
 static char g_config_path[512];
 static QTimer *g_action_timer = nullptr;
 
-/*
- * Restart state machine: after a RESTART action we stop the stream,
- * wait for OBS_FRONTEND_EVENT_STREAMING_STOPPED (full cleanup) plus
- * a safety delay, then start again.  Polling
- * obs_frontend_streaming_active() alone isn't safe -- OBS flips that
- * flag before the RTMP connect thread has exited, and starting a new
- * stream while the old thread is still tearing down causes a crash
- * inside obs-outputs (null-pointer memmove in the connect thread).
- */
-static std::atomic<bool> g_restart_pending{false};
-static bool g_restart_stream_fully_stopped = false;
-static time_t g_restart_stop_time = 0;
-
-/*
- * Set when Sync calls obs_frontend_streaming_stop() for a STOP action, so
- * the output-stop callback does not mistake that stop for a user stop.
- */
-static std::atomic<bool> g_sync_stop_requested{false};
-static time_t g_sync_stop_time = 0;
+/* Restart and Sync-stop state. See sched_runner_t in scheduler.h. */
+static sched_runner_t g_runner;
 
 /*
  * Streaming output whose "stop" signal reports the output stop code. The
@@ -76,43 +58,22 @@ static obs_output_t *g_stream_output = nullptr;
 
 /*
  * OBS reports the output stop code on the streaming output's "stop"
- * signal. A stop Sync requested (STOP or RESTART) is not a user stop and
- * must not trigger a retry. Any other stop with a failure code schedules
- * an output retry, unless a restart is already pending; a successful one
- * is a user stop.
+ * signal. The runner decides what the stop means; this only logs it.
  */
 static void on_output_stop(void *data, calldata_t *cd)
 {
 	(void)data;
 	int code = (int)calldata_int(cd, "code");
 
-	if (!g_scheduler.running)
-		return;
+	sched_output_stop_t kind = sched_runner_on_output_stop(&g_runner, &g_scheduler, code == OBS_OUTPUT_SUCCESS);
 
-	sched_output_stop_t kind = scheduler_classify_output_stop(g_sync_stop_requested, code == OBS_OUTPUT_SUCCESS);
-
-	if (kind == SCHED_OUTPUT_STOP_IGNORE)
-		return;
-
-	if (kind == SCHED_OUTPUT_STOP_SYNC) {
-		g_sync_stop_requested = false;
-		return;
-	}
-
-	if (kind == SCHED_OUTPUT_STOP_USER) {
+	if (kind == SCHED_OUTPUT_STOP_USER)
 		obs_log(LOG_INFO, "Stream stopped by user; watchdog and retry disabled");
-		scheduler_note_user_stop(&g_scheduler);
-	} else if (g_restart_pending) {
-		/*
-		 * The restart already starts the stream again, so a failure
-		 * during the restart delay must not schedule an output retry.
-		 */
+	else if (kind == SCHED_OUTPUT_STOP_FAILURE_IN_RESTART)
 		obs_log(LOG_INFO, "OBS output stopped with error code %d during restart; restart already scheduled",
 			code);
-	} else {
+	else if (kind == SCHED_OUTPUT_STOP_FAILURE)
 		obs_log(LOG_WARNING, "OBS output stopped with error code %d; scheduling retry", code);
-		scheduler_note_output_failure(&g_scheduler);
-	}
 }
 
 /*
@@ -231,67 +192,34 @@ static bool restore_dock_layout(QMainWindow *main_window)
 
 static void on_action_tick()
 {
-	if (!g_scheduler.running) {
-		g_sync_stop_requested = false;
-		return;
-	}
+	/* Query OBS only while Sync runs, as the runner ignores the value
+	 * otherwise. */
+	bool streaming_active = g_scheduler.running && obs_frontend_streaming_active();
 
-	/*
-	 * A user stop cancels any queued start or restart and any restart
-	 * delay for the current broadcast.
-	 */
-	if (scheduler_user_stop_latched(&g_scheduler)) {
-		g_restart_pending = false;
-		g_restart_stream_fully_stopped = false;
-	}
-
-	/* A stop that never produced a stop signal (the stream was already
-	 * stopped) must not swallow a later user stop. */
-	if (g_sync_stop_requested && !obs_frontend_streaming_active() && (time(NULL) - g_sync_stop_time) > 10)
-		g_sync_stop_requested = false;
-
-	if (g_restart_pending) {
-		if (!g_restart_stream_fully_stopped)
-			return;
-
-		bool delay_elapsed = (time(NULL) - g_restart_stop_time) >= SCHED_RESTART_DELAY_SEC;
-
-		if (delay_elapsed) {
-			g_restart_pending = false;
-			g_restart_stream_fully_stopped = false;
-			scheduler_consume_action(&g_scheduler);
-			obs_frontend_streaming_start();
-			obs_log(LOG_INFO, "Auto-started streaming after restart delay");
-		}
-		return;
-	}
-
-	long action = scheduler_consume_action(&g_scheduler);
-	if (action == SCHED_ACTION_START) {
+	switch (sched_runner_tick(&g_runner, &g_scheduler, time(NULL), streaming_active)) {
+	case SCHED_RUNNER_START:
 		obs_frontend_streaming_start();
 		obs_log(LOG_INFO, "Auto-started streaming from schedule");
-	} else if (action == SCHED_ACTION_STOP) {
-		g_sync_stop_requested = true;
-		g_sync_stop_time = time(NULL);
+		break;
+	case SCHED_RUNNER_START_AFTER_RESTART:
+		obs_frontend_streaming_start();
+		obs_log(LOG_INFO, "Auto-started streaming after restart delay");
+		break;
+	case SCHED_RUNNER_STOP:
 		obs_frontend_streaming_stop();
 		obs_log(LOG_INFO, "Auto-stopped streaming from schedule");
-	} else if (action == SCHED_ACTION_RESTART) {
-		g_restart_pending = true;
-		g_restart_stop_time = time(NULL);
-		if (obs_frontend_streaming_active()) {
-			g_restart_stream_fully_stopped = false;
-			g_sync_stop_requested = true;
-			g_sync_stop_time = time(NULL);
-			obs_frontend_streaming_stop();
-		} else {
-			/* The output already stopped (for example after a failed
-			 * start), so no STREAMING_STOPPED event will arrive. */
-			g_restart_stream_fully_stopped = true;
-		}
+		break;
+	case SCHED_RUNNER_STOP_FOR_RESTART:
+		obs_frontend_streaming_stop();
+		[[fallthrough]];
+	case SCHED_RUNNER_RESTART_WAIT:
 		obs_log(LOG_INFO,
 			"Auto-stopped streaming for broadcast transition, "
 			"will restart in %ds after cleanup completes",
 			SCHED_RESTART_DELAY_SEC);
+		break;
+	case SCHED_RUNNER_NONE:
+		break;
 	}
 }
 
@@ -356,11 +284,8 @@ static void autostart_scheduler_if_enabled(void)
 
 static void on_frontend_event(enum obs_frontend_event event, void *)
 {
-	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && g_restart_pending) {
-		g_restart_stream_fully_stopped = true;
-		g_restart_stop_time = time(NULL);
+	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && sched_runner_on_streaming_stopped(&g_runner, time(NULL)))
 		obs_log(LOG_INFO, "Stream fully stopped, restart delay begins now");
-	}
 
 	/* Rebind before the output starts. OBS creates the output lazily in
 	 * SetupStreaming and replaces it when the output type changes. */
@@ -425,6 +350,7 @@ bool obs_module_load(void)
 	obs_log(LOG_INFO, "plugin loaded (version %s)", PLUGIN_VERSION);
 
 	scheduler_init(&g_scheduler);
+	sched_runner_init(&g_runner);
 
 	/* Build the config directory and file paths */
 	char *config_dir = obs_module_config_path("");

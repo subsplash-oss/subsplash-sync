@@ -19,7 +19,24 @@ typedef enum {
 	SCHED_OUTPUT_STOP_SYNC,
 	SCHED_OUTPUT_STOP_USER,
 	SCHED_OUTPUT_STOP_FAILURE,
+	/* A failure while a restart is pending; the restart starts the stream. */
+	SCHED_OUTPUT_STOP_FAILURE_IN_RESTART,
 } sched_output_stop_t;
+
+/* What the plugin must do with OBS after an action-runner tick. */
+typedef enum {
+	SCHED_RUNNER_NONE = 0,
+	/* Start streaming for a scheduled START or an output retry. */
+	SCHED_RUNNER_START,
+	/* Start streaming because the restart delay ended. */
+	SCHED_RUNNER_START_AFTER_RESTART,
+	/* Stop streaming for a scheduled STOP. */
+	SCHED_RUNNER_STOP,
+	/* Stop streaming for a RESTART; the start follows the restart delay. */
+	SCHED_RUNNER_STOP_FOR_RESTART,
+	/* A RESTART with the stream already stopped; only the delay runs. */
+	SCHED_RUNNER_RESTART_WAIT,
+} sched_runner_cmd_t;
 
 /*
  * Start lead must not exceed 2 minutes or the stream won't be
@@ -144,6 +161,33 @@ typedef struct {
 	volatile bool stop_requested;
 } scheduler_t;
 
+/*
+ * Action runner: drains scheduler actions on the UI thread and holds the
+ * restart and Sync-stop state between OBS calls.
+ *
+ * A RESTART stops the stream, waits for OBS_FRONTEND_EVENT_STREAMING_STOPPED
+ * (full cleanup) plus SCHED_RESTART_DELAY_SEC, then starts again. Polling
+ * obs_frontend_streaming_active() alone is not safe: OBS clears that flag
+ * before the RTMP connect thread exits, and a start during that teardown
+ * crashes inside obs-outputs.
+ *
+ * The OBS output thread reads restart_pending and reads and writes
+ * sync_stop_requested, so both use the sched_atomic_* helpers. The other
+ * fields belong to the UI thread.
+ */
+typedef struct {
+	volatile long restart_pending;
+	bool restart_stream_fully_stopped;
+	time_t restart_stop_time;
+
+	/*
+	 * Set when Sync stops the stream, so the output-stop callback does
+	 * not mistake that stop for a user stop.
+	 */
+	volatile long sync_stop_requested;
+	time_t sync_stop_time;
+} sched_runner_t;
+
 bool scheduler_init(scheduler_t *scheduler);
 void scheduler_configure(scheduler_t *scheduler, const char *base_url, const char *client_id, const char *client_secret,
 			 const char *app_key, int start_lead_minutes, int stop_lag_minutes);
@@ -161,6 +205,11 @@ void scheduler_get_status(scheduler_t *scheduler, char *status, size_t status_le
 int compute_poll_interval(const scheduler_t *scheduler);
 int compute_output_retry_delay(int retry_count);
 time_t scheduler_get_next_poll_epoch(scheduler_t *scheduler);
+
+void sched_runner_init(sched_runner_t *runner);
+sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active);
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now);
+sched_output_stop_t sched_runner_on_output_stop(sched_runner_t *runner, scheduler_t *scheduler, bool output_success);
 
 #ifdef __cplusplus
 }

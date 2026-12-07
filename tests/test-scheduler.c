@@ -1725,6 +1725,219 @@ static void test_output_stop_classification(void **state)
 }
 
 /* ================================================================== */
+/* Action runner tests                                                */
+/* ================================================================== */
+
+static void init_runner_test(scheduler_t *s, sched_runner_t *r)
+{
+	init_test_scheduler(s);
+	s->running = true;
+	sched_runner_init(r);
+}
+
+static void test_runner_start_from_schedule(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_START);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1001, true), SCHED_RUNNER_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_restart_waits_for_stopped_event(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_RESTART;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_true(r.restart_pending);
+	assert_true(r.sync_stop_requested);
+
+	/* The Sync stop is not a user stop. */
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_false(r.sync_stop_requested);
+	assert_false(scheduler_user_stop_latched(&s));
+
+	/* No start before STREAMING_STOPPED, however long the wait. */
+	assert_int_equal(sched_runner_tick(&r, &s, 1100, false), SCHED_RUNNER_NONE);
+
+	/* The delay counts from STREAMING_STOPPED. */
+	assert_true(sched_runner_on_streaming_stopped(&r, 1100));
+	assert_int_equal(sched_runner_tick(&r, &s, 1100 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1100 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+	assert_false(r.restart_pending);
+	assert_false(r.restart_stream_fully_stopped);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_restart_when_already_stopped(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_RESTART;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_RESTART_WAIT);
+	assert_true(r.restart_pending);
+	assert_false(r.sync_stop_requested);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+	assert_false(r.restart_pending);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_streaming_stopped_without_restart_is_ignored(void **state)
+{
+	(void)state;
+	sched_runner_t r;
+	sched_runner_init(&r);
+
+	assert_false(sched_runner_on_streaming_stopped(&r, 1000));
+	assert_false(r.restart_stream_fully_stopped);
+}
+
+static void test_runner_stop_marks_sync_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP);
+	assert_true(r.sync_stop_requested);
+
+	/* The next output stop is SYNC, even with a failure code. */
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, false), SCHED_OUTPUT_STOP_SYNC);
+	assert_false(r.sync_stop_requested);
+	assert_int_equal(s.output_failure_event, 0);
+	assert_false(scheduler_user_stop_latched(&s));
+
+	/* A later stop with the flag clear is a user stop. */
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_USER);
+	assert_true(scheduler_user_stop_latched(&s));
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_user_stop_cancels_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_RESTART;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_true(sched_runner_on_streaming_stopped(&r, 1002));
+
+	/* The user starts the stream by hand, then stops it. */
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_USER);
+	assert_true(scheduler_user_stop_latched(&s));
+	assert_int_equal(s.user_stop_event, 1);
+
+	/* The restart is canceled: no start after the delay. */
+	assert_int_equal(sched_runner_tick(&r, &s, 1002 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
+	assert_false(r.restart_pending);
+	assert_false(r.restart_stream_fully_stopped);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_failure_during_restart_no_retry(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_RESTART;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_RESTART_WAIT);
+
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, false), SCHED_OUTPUT_STOP_FAILURE_IN_RESTART);
+	assert_int_equal(s.output_failure_event, 0);
+	assert_false(scheduler_user_stop_latched(&s));
+	assert_true(r.restart_pending);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_failure_schedules_retry(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, false), SCHED_OUTPUT_STOP_FAILURE);
+	assert_int_equal(s.output_failure_event, 1);
+	assert_false(scheduler_user_stop_latched(&s));
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_output_stop_ignored_when_not_running(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	s.running = false;
+	r.sync_stop_requested = 1;
+
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_IGNORE);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, false), SCHED_OUTPUT_STOP_IGNORE);
+	assert_false(scheduler_user_stop_latched(&s));
+	assert_int_equal(s.output_failure_event, 0);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_stale_sync_stop_clears(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* A STOP while OBS is already stopped never gets a stop signal. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_STOP);
+	assert_true(r.sync_stop_requested);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1010, false), SCHED_RUNNER_NONE);
+	assert_true(r.sync_stop_requested);
+
+	/* An active stream keeps the flag for its stop signal. */
+	assert_int_equal(sched_runner_tick(&r, &s, 1011, true), SCHED_RUNNER_NONE);
+	assert_true(r.sync_stop_requested);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1011, false), SCHED_RUNNER_NONE);
+	assert_false(r.sync_stop_requested);
+
+	/* A later stop is then a user stop. */
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_USER);
+
+	destroy_test_scheduler(&s);
+}
+
+/* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
 
@@ -1813,6 +2026,17 @@ int main(void)
 		cmocka_unit_test(test_user_stop_latch_clears_on_new_broadcast),
 		cmocka_unit_test(test_user_stop_before_start_clears_latch),
 		cmocka_unit_test(test_output_stop_classification),
+		/* action runner */
+		cmocka_unit_test(test_runner_start_from_schedule),
+		cmocka_unit_test(test_runner_restart_waits_for_stopped_event),
+		cmocka_unit_test(test_runner_restart_when_already_stopped),
+		cmocka_unit_test(test_streaming_stopped_without_restart_is_ignored),
+		cmocka_unit_test(test_runner_stop_marks_sync_stop),
+		cmocka_unit_test(test_runner_user_stop_cancels_restart),
+		cmocka_unit_test(test_runner_failure_during_restart_no_retry),
+		cmocka_unit_test(test_runner_failure_schedules_retry),
+		cmocka_unit_test(test_runner_output_stop_ignored_when_not_running),
+		cmocka_unit_test(test_runner_stale_sync_stop_clears),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
