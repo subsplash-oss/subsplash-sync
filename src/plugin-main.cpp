@@ -88,15 +88,18 @@ static void on_output_stop(void *data, calldata_t *cd)
 	if (!g_scheduler.running)
 		return;
 
-	if (g_restart_pending)
+	sched_output_stop_t kind =
+		scheduler_classify_output_stop(g_restart_pending, g_sync_stop_requested, code == OBS_OUTPUT_SUCCESS);
+
+	if (kind == SCHED_OUTPUT_STOP_IGNORE)
 		return;
 
-	if (g_sync_stop_requested) {
+	if (kind == SCHED_OUTPUT_STOP_SYNC) {
 		g_sync_stop_requested = false;
 		return;
 	}
 
-	if (code == OBS_OUTPUT_SUCCESS) {
+	if (kind == SCHED_OUTPUT_STOP_USER) {
 		obs_log(LOG_INFO, "Stream stopped by user; watchdog and retry disabled");
 		scheduler_note_user_stop(&g_scheduler);
 	} else {
@@ -224,6 +227,15 @@ static void on_action_tick()
 	if (!g_scheduler.running) {
 		g_sync_stop_requested = false;
 		return;
+	}
+
+	/*
+	 * A user stop cancels any queued start or restart and any restart
+	 * delay for the current broadcast.
+	 */
+	if (scheduler_user_stop_latched(&g_scheduler)) {
+		g_restart_pending = false;
+		g_restart_stream_fully_stopped = false;
 	}
 
 	/* A stop that never produced a stop signal (the stream was already

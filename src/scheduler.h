@@ -13,6 +13,14 @@ extern "C" {
 #define SCHED_ACTION_STOP    2
 #define SCHED_ACTION_RESTART 3
 
+/* What an OBS output stop means to the scheduler. */
+typedef enum {
+	SCHED_OUTPUT_STOP_IGNORE = 0,
+	SCHED_OUTPUT_STOP_SYNC,
+	SCHED_OUTPUT_STOP_USER,
+	SCHED_OUTPUT_STOP_FAILURE,
+} sched_output_stop_t;
+
 /*
  * Start lead must not exceed 2 minutes or the stream won't be
  * associated with the scheduled broadcast event at start time.
@@ -92,6 +100,13 @@ typedef struct {
 	volatile long output_failure_event;
 
 	/*
+	 * Set when the user stops the stream. A queued START or RESTART is
+	 * dropped while it is set, so a stop cannot be undone by an action
+	 * queued just before it. Cleared when a new broadcast is tracked.
+	 */
+	volatile long user_stop_latched;
+
+	/*
 	 * Cached start/end times from the tracked broadcast. Start is
 	 * used to derive the adaptive poll interval; end is the primary
 	 * STOP signal and safety net when the API is unreachable.
@@ -138,6 +153,8 @@ long scheduler_consume_action(scheduler_t *scheduler);
 void scheduler_wake(scheduler_t *scheduler);
 void scheduler_note_user_stop(scheduler_t *scheduler);
 void scheduler_note_output_failure(scheduler_t *scheduler);
+bool scheduler_user_stop_latched(scheduler_t *scheduler);
+sched_output_stop_t scheduler_classify_output_stop(bool restart_pending, bool sync_stop_requested, bool output_success);
 void scheduler_get_status(scheduler_t *scheduler, char *status, size_t status_len, char *next_broadcast,
 			  size_t next_broadcast_len, char *last_activity, size_t last_activity_len);
 int compute_poll_interval(const scheduler_t *scheduler);

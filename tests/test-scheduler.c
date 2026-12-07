@@ -1260,6 +1260,23 @@ static void test_poll_interval_output_retry_past_due(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_poll_interval_clamps_to_watchdog(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	/* An armed watchdog 10s out must pull the idle interval down to 10s. */
+	s.acted_started = true;
+	s.acted_stopped = false;
+	s.watchdog_deadline = time(NULL) + 10;
+
+	int interval = compute_poll_interval(&s);
+	assert_true(interval >= 8 && interval <= 10);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_retry_signals_start(void **state)
 {
 	(void)state;
@@ -1342,6 +1359,144 @@ static void test_output_retry_ignored_after_user_stop(void **state)
 	destroy_test_scheduler(&s);
 }
 
+/* Arm a due output retry for a tracked broadcast. */
+static void setup_due_retry(scheduler_t *s, const char *id, time_t now)
+{
+	s->acted_started = true;
+	s->acted_stopped = false;
+	s->broadcast_live = false;
+	snprintf(s->acted_broadcast_id, sizeof(s->acted_broadcast_id), "%s", id);
+	s->cached_start_epoch = now - 60;
+	s->cached_end_epoch = now + 3600;
+	s->output_retry_pending = true;
+	s->output_retry_at = now - 1;
+}
+
+static void test_output_retry_cleared_when_live(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	setup_due_retry(&s, "bc-rl", now);
+	make_broadcast(&mock_broadcast, "bc-rl", "live", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+
+	scheduler_poll_once(&s);
+	assert_int_not_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_output_retry_cleared_when_ended(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	setup_due_retry(&s, "bc-re", now);
+	make_broadcast(&mock_broadcast, "bc-re", "ended", now - 3600, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+
+	scheduler_poll_once(&s);
+	assert_int_not_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_output_retry_cleared_when_deleted(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	setup_due_retry(&s, "bc-rd", now);
+	mock_fetch_result = SUBSPLASH_FETCH_NO_DATA;
+	memset(&mock_broadcast, 0, sizeof(mock_broadcast));
+	mock_by_id_result = SUBSPLASH_FETCH_NOT_FOUND;
+
+	scheduler_poll_once(&s);
+	assert_int_not_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_output_retry_cleared_when_broadcast_changes(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	setup_due_retry(&s, "bc-ro", now);
+	make_broadcast(&mock_broadcast, "bc-rn", "scheduled", now + 600, now + 7200, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+
+	scheduler_poll_once(&s);
+	assert_int_not_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+	assert_string_equal(s.acted_broadcast_id, "bc-rn");
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_output_retry_fires_on_api_error(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	setup_due_retry(&s, "bc-ra", now);
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_api_error_keeps_restart_activity(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-ae", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	s.action = SCHED_ACTION_NONE;
+
+	/* A watchdog restart sets Last Event. */
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_RESTART);
+	assert_true(strstr(s.last_activity, "Restarting") != NULL);
+	s.action = SCHED_ACTION_NONE;
+
+	/* An API error must not replace the restart line. */
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+	scheduler_poll_once(&s);
+	assert_true(strstr(s.last_activity, "Restarting") != NULL);
+	assert_string_equal(s.status_text, "Connection problem — check your internet (retrying)");
+
+	destroy_test_scheduler(&s);
+}
+
 /* ================================================================== */
 /* Manual stop tests                                                  */
 /* ================================================================== */
@@ -1387,6 +1542,89 @@ static void test_user_stop_ignored_when_not_started(void **state)
 	assert_false(s.acted_stopped);
 
 	destroy_test_scheduler(&s);
+}
+
+static void test_user_stop_cancels_queued_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	s.action = SCHED_ACTION_RESTART;
+	scheduler_note_user_stop(&s);
+
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_user_stop_cancels_queued_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	s.action = SCHED_ACTION_START;
+	scheduler_note_user_stop(&s);
+
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_user_stop_does_not_suppress_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	s.action = SCHED_ACTION_STOP;
+	scheduler_note_user_stop(&s);
+
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_STOP);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_user_stop_latch_clears_on_new_broadcast(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-l1", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	s.action = SCHED_ACTION_NONE;
+
+	scheduler_note_user_stop(&s);
+	assert_true(scheduler_user_stop_latched(&s));
+
+	/* A new broadcast clears the latch and may start. */
+	make_broadcast(&mock_broadcast, "bc-l2", "scheduled", now + 60, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_false(scheduler_user_stop_latched(&s));
+	assert_int_equal(s.action, SCHED_ACTION_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_output_stop_classification(void **state)
+{
+	(void)state;
+
+	/* A stop during a restart is not a user stop. */
+	assert_int_equal(scheduler_classify_output_stop(true, false, true), SCHED_OUTPUT_STOP_IGNORE);
+	assert_int_equal(scheduler_classify_output_stop(true, true, true), SCHED_OUTPUT_STOP_IGNORE);
+	/* A stop Sync requested is not a user stop. */
+	assert_int_equal(scheduler_classify_output_stop(false, true, true), SCHED_OUTPUT_STOP_SYNC);
+	/* A successful stop is a user stop; a failed one schedules a retry. */
+	assert_int_equal(scheduler_classify_output_stop(false, false, true), SCHED_OUTPUT_STOP_USER);
+	assert_int_equal(scheduler_classify_output_stop(false, false, false), SCHED_OUTPUT_STOP_FAILURE);
 }
 
 /* ================================================================== */
@@ -1455,14 +1693,26 @@ int main(void)
 		cmocka_unit_test(test_output_retry_due_after_delay),
 		cmocka_unit_test(test_poll_interval_clamps_to_output_retry),
 		cmocka_unit_test(test_poll_interval_output_retry_past_due),
+		cmocka_unit_test(test_poll_interval_clamps_to_watchdog),
 		cmocka_unit_test(test_output_retry_signals_start),
 		cmocka_unit_test(test_output_retry_stops_when_live),
 		cmocka_unit_test(test_output_retry_stops_after_end),
 		cmocka_unit_test(test_output_retry_ignored_when_not_started),
 		cmocka_unit_test(test_output_retry_ignored_after_user_stop),
+		cmocka_unit_test(test_output_retry_cleared_when_live),
+		cmocka_unit_test(test_output_retry_cleared_when_ended),
+		cmocka_unit_test(test_output_retry_cleared_when_deleted),
+		cmocka_unit_test(test_output_retry_cleared_when_broadcast_changes),
+		cmocka_unit_test(test_output_retry_fires_on_api_error),
+		cmocka_unit_test(test_api_error_keeps_restart_activity),
 		/* manual stop */
 		cmocka_unit_test(test_user_stop_disables_watchdog_and_retry),
 		cmocka_unit_test(test_user_stop_ignored_when_not_started),
+		cmocka_unit_test(test_user_stop_cancels_queued_restart),
+		cmocka_unit_test(test_user_stop_cancels_queued_start),
+		cmocka_unit_test(test_user_stop_does_not_suppress_stop),
+		cmocka_unit_test(test_user_stop_latch_clears_on_new_broadcast),
+		cmocka_unit_test(test_output_stop_classification),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
