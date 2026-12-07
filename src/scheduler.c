@@ -372,8 +372,11 @@ static void *scheduler_thread_func(void *arg)
 #endif
 		ts.tv_sec += wait_sec;
 
+		/* Check stop_requested under the mutex so a stop signaled just
+		 * before the wait is not missed. */
 		pthread_mutex_lock(&scheduler->stop_mutex);
-		pthread_cond_timedwait(&scheduler->stop_cond, &scheduler->stop_mutex, &ts);
+		if (!scheduler->stop_requested)
+			pthread_cond_timedwait(&scheduler->stop_cond, &scheduler->stop_mutex, &ts);
 		pthread_mutex_unlock(&scheduler->stop_mutex);
 
 		if (scheduler->stop_requested)
@@ -986,10 +989,17 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
 			return SCHED_RUNNER_NONE;
 
-		/* A STOP queued during the delay cancels the restart. */
+		/*
+		 * A STOP queued during the delay cancels the restart. It still
+		 * stops a stream the user started during the delay.
+		 */
 		runner_clear_restart(runner);
-		if (scheduler_consume_action(scheduler) == SCHED_ACTION_STOP)
-			return SCHED_RUNNER_NONE;
+		if (scheduler_consume_action(scheduler) == SCHED_ACTION_STOP) {
+			if (!streaming_active)
+				return SCHED_RUNNER_NONE;
+			runner_request_sync_stop(runner, now);
+			return SCHED_RUNNER_STOP;
+		}
 		return SCHED_RUNNER_START_AFTER_RESTART;
 	}
 

@@ -1982,6 +1982,30 @@ static void test_runner_deleted_during_restart_no_start(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_runner_stop_during_restart_stops_manual_stream(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_restart(&s, &r, "bc-rm1", 1000);
+
+	/* The broadcast is deleted while the user streams by hand. */
+	mock_fetch_result = SUBSPLASH_FETCH_NO_DATA;
+	memset(&mock_broadcast, 0, sizeof(mock_broadcast));
+	mock_by_id_result = SUBSPLASH_FETCH_NOT_FOUND;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_STOP);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, true), SCHED_RUNNER_STOP);
+	assert_false(r.restart_pending);
+	assert_true(r.sync_stop_requested);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_runner_ended_during_restart_no_start(void **state)
 {
 	(void)state;
@@ -2354,6 +2378,7 @@ int main(void)
 		cmocka_unit_test(test_retry_after_cached_stop_keeps_stop),
 		cmocka_unit_test(test_runner_sync_off_cancels_restart),
 		cmocka_unit_test(test_scheduler_start_clears_queued_action),
+		cmocka_unit_test(test_runner_stop_during_restart_stops_manual_stream),
 		cmocka_unit_test(test_watchdog_waits_for_output_retry),
 		cmocka_unit_test(test_poll_interval_retry_holds_watchdog),
 		cmocka_unit_test(test_watchdog_window_after_transition_restart),
