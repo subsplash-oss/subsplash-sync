@@ -537,6 +537,12 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 				scheduler->acted_broadcast_id);
 			set_status(scheduler, "Stopped by user", NULL);
 			status_set = true;
+		} else {
+			/*
+			 * The stop was not for a stream Sync started for the
+			 * current broadcast, so it must not block a later START.
+			 */
+			sched_atomic_store(&scheduler->user_stop_latched, 0);
 		}
 	}
 

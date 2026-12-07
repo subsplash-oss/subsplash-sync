@@ -102,7 +102,8 @@ typedef struct {
 	/*
 	 * Set when the user stops the stream. A queued START or RESTART is
 	 * dropped while it is set, so a stop cannot be undone by an action
-	 * queued just before it. Cleared when a new broadcast is tracked.
+	 * queued just before it. Cleared when a new broadcast is tracked, or
+	 * when the stop is not for a stream Sync started.
 	 */
 	volatile long user_stop_latched;
 

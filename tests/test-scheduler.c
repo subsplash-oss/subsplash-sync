@@ -1613,6 +1613,37 @@ static void test_user_stop_latch_clears_on_new_broadcast(void **state)
 	destroy_test_scheduler(&s);
 }
 
+static void test_user_stop_before_start_clears_latch(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+
+	/* Track a broadcast outside its start window; Sync has not started. */
+	make_broadcast(&mock_broadcast, "bc-l3", "scheduled", now + 300, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_false(s.acted_started);
+	s.action = SCHED_ACTION_NONE;
+
+	/* A manual stop before Sync starts must not latch. */
+	scheduler_note_user_stop(&s);
+	scheduler_poll_once(&s);
+	assert_false(scheduler_user_stop_latched(&s));
+	assert_false(s.user_stopped);
+
+	/* At the trigger time the scheduled START still fires. */
+	make_broadcast(&mock_broadcast, "bc-l3", "scheduled", now + 60, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_START);
+
+	destroy_test_scheduler(&s);
+}
+
 static void test_output_stop_classification(void **state)
 {
 	(void)state;
@@ -1712,6 +1743,7 @@ int main(void)
 		cmocka_unit_test(test_user_stop_cancels_queued_start),
 		cmocka_unit_test(test_user_stop_does_not_suppress_stop),
 		cmocka_unit_test(test_user_stop_latch_clears_on_new_broadcast),
+		cmocka_unit_test(test_user_stop_before_start_clears_latch),
 		cmocka_unit_test(test_output_stop_classification),
 	};
 
