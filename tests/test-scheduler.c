@@ -1937,6 +1937,149 @@ static void test_runner_stale_sync_stop_clears(void **state)
 	destroy_test_scheduler(&s);
 }
 
+/*
+ * Start a stream for a scheduled broadcast, then drive a watchdog RESTART
+ * through the runner up to the start of the restart delay at `stopped_at`.
+ */
+static void start_then_restart(scheduler_t *s, sched_runner_t *r, const char *id, time_t stopped_at)
+{
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, id, "scheduled", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(s);
+	assert_int_equal(sched_runner_tick(r, s, stopped_at, false), SCHED_RUNNER_START);
+
+	s->watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(s);
+	assert_int_equal(sched_runner_tick(r, s, stopped_at, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(r, s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_true(sched_runner_on_streaming_stopped(r, stopped_at));
+}
+
+static void test_runner_deleted_during_restart_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_restart(&s, &r, "bc-rd1", 1000);
+
+	/* The broadcast is deleted during the restart delay. */
+	mock_fetch_result = SUBSPLASH_FETCH_NO_DATA;
+	memset(&mock_broadcast, 0, sizeof(mock_broadcast));
+	mock_by_id_result = SUBSPLASH_FETCH_NOT_FOUND;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_STOP);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
+	assert_false(r.restart_pending);
+	assert_false(r.restart_stream_fully_stopped);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC + 1, false), SCHED_RUNNER_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_ended_during_restart_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_restart(&s, &r, "bc-re1", 1000);
+
+	/* The broadcast ends during the restart delay. */
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-re1", "ended", now - 60, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_STOP);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
+	assert_false(r.restart_pending);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_no_restart_near_stop_time(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-wl", "scheduled", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	s.action = SCHED_ACTION_NONE;
+
+	/*
+	 * The stop trigger (end + 2 min lag) is 20s away, so a restart
+	 * would start after it. The watchdog gives up instead.
+	 */
+	make_broadcast(&mock_broadcast, "bc-wl", "scheduled", now - 60, now - 100, false);
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(s.watchdog_restarts, 0);
+	assert_true(s.watchdog_gave_up);
+	assert_int_equal(s.watchdog_deadline, 0);
+	assert_false(s.acted_stopped);
+	assert_string_equal(s.status_text, "Stream did not go live");
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_restarts_when_stop_is_far(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	s.acted_started = true;
+	s.watchdog_deadline = 1000;
+	s.stop_lag_minutes = 2;
+
+	/* The restart ends at 1031, one second before the stop at 1032. */
+	s.cached_end_epoch = 912;
+	assert_true(watchdog_restart_due(&s, true, false, 1001));
+	assert_false(watchdog_give_up_due(&s, true, false, 1001));
+
+	/* The restart would end exactly at the stop trigger. */
+	s.cached_end_epoch = 911;
+	assert_false(watchdog_restart_due(&s, true, false, 1001));
+	assert_true(watchdog_give_up_due(&s, true, false, 1001));
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_retry_after_cached_stop_keeps_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+
+	time_t now = time(NULL);
+	setup_due_retry(&s, "bc-rs", now);
+	s.watchdog_deadline = now + 60;
+	s.cached_end_epoch = now - 200;
+
+	/* The cached stop fires first in the poll, then the due retry. */
+	check_cached_stop(&s, now);
+	assert_int_equal(s.action, SCHED_ACTION_STOP);
+	assert_false(fire_output_retry(&s));
+	assert_int_equal(s.action, SCHED_ACTION_STOP);
+	assert_false(s.output_retry_pending);
+	assert_int_equal(s.watchdog_deadline, now + 60);
+
+	destroy_test_scheduler(&s);
+}
+
 /* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
@@ -2037,6 +2180,11 @@ int main(void)
 		cmocka_unit_test(test_runner_failure_schedules_retry),
 		cmocka_unit_test(test_runner_output_stop_ignored_when_not_running),
 		cmocka_unit_test(test_runner_stale_sync_stop_clears),
+		cmocka_unit_test(test_runner_deleted_during_restart_no_start),
+		cmocka_unit_test(test_runner_ended_during_restart_no_start),
+		cmocka_unit_test(test_watchdog_no_restart_near_stop_time),
+		cmocka_unit_test(test_watchdog_restarts_when_stop_is_far),
+		cmocka_unit_test(test_retry_after_cached_stop_keeps_stop),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

@@ -474,6 +474,14 @@ static void check_cached_stop(scheduler_t *scheduler, time_t now)
 /* Watchdog and output-retry decisions                                */
 /* ------------------------------------------------------------------ */
 
+/* A restart now would start the stream after the scheduled stop. */
+static bool restart_ends_after_stop(const scheduler_t *scheduler, time_t now)
+{
+	if (scheduler->cached_end_epoch <= 0)
+		return false;
+	return now + SCHED_RESTART_DELAY_SEC >= scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60);
+}
+
 static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now)
 {
 	if (scheduler->watchdog_deadline <= 0)
@@ -483,6 +491,8 @@ static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled
 	if (!scheduler->acted_started || scheduler->acted_stopped)
 		return false;
 	if (scheduler->watchdog_restarts >= SCHED_WATCHDOG_MAX_RESTARTS)
+		return false;
+	if (restart_ends_after_stop(scheduler, now))
 		return false;
 	return now >= scheduler->watchdog_deadline;
 }
@@ -495,7 +505,7 @@ static bool watchdog_give_up_due(const scheduler_t *scheduler, bool is_scheduled
 		return false;
 	if (!scheduler->acted_started || scheduler->acted_stopped)
 		return false;
-	if (scheduler->watchdog_restarts < SCHED_WATCHDOG_MAX_RESTARTS)
+	if (scheduler->watchdog_restarts < SCHED_WATCHDOG_MAX_RESTARTS && !restart_ends_after_stop(scheduler, now))
 		return false;
 	return now >= scheduler->watchdog_deadline;
 }
@@ -566,9 +576,16 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 /* Core poll logic                                                    */
 /* ------------------------------------------------------------------ */
 
-static void fire_output_retry(scheduler_t *scheduler)
+/*
+ * Signal START for a due output retry. Returns false and signals nothing
+ * when a STOP is already queued for the broadcast.
+ */
+static bool fire_output_retry(scheduler_t *scheduler)
 {
 	scheduler->output_retry_pending = false;
+
+	if (scheduler->acted_stopped)
+		return false;
 
 	/*
 	 * The retried connection needs a full watchdog window before the
@@ -580,6 +597,7 @@ static void fire_output_retry(scheduler_t *scheduler)
 	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 	obs_log(LOG_INFO, "Retrying stream start for broadcast %s", scheduler->acted_broadcast_id);
 	set_status(scheduler, "Retrying stream start", NULL);
+	return true;
 }
 
 static void scheduler_poll_once(scheduler_t *scheduler)
@@ -600,10 +618,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		 * end time so STOP still fires if scheduled.
 		 */
 		check_cached_stop(scheduler, time(NULL));
-		if (retry_due) {
-			fire_output_retry(scheduler);
+		if (retry_due && fire_output_retry(scheduler))
 			return;
-		}
 		set_status_keep_activity(scheduler, "Not authorized — check your App Key",
 					 "Check your client role and App Key");
 		return;
@@ -618,10 +634,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		 * end time so STOP still fires if scheduled.
 		 */
 		check_cached_stop(scheduler, time(NULL));
-		if (retry_due) {
-			fire_output_retry(scheduler);
+		if (retry_due && fire_output_retry(scheduler))
 			return;
-		}
 		set_status_keep_activity(scheduler, "Connection problem — check your internet (retrying)", NULL);
 		return;
 	}
@@ -679,12 +693,10 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		}
 
 		if (retry_due) {
-			if (retry_blocked) {
+			if (retry_blocked)
 				scheduler->output_retry_pending = false;
-			} else {
-				fire_output_retry(scheduler);
+			else if (fire_output_retry(scheduler))
 				return;
-			}
 		}
 
 		scheduler->cached_start_epoch = 0;
@@ -709,12 +721,10 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	if (retry_due) {
 		bool same_broadcast = strcmp(scheduler->acted_broadcast_id, broadcast.id) == 0;
 
-		if (!same_broadcast || is_live || is_terminal) {
+		if (!same_broadcast || is_live || is_terminal)
 			scheduler->output_retry_pending = false;
-		} else {
-			fire_output_retry(scheduler);
+		else if (fire_output_retry(scheduler))
 			return;
-		}
 	}
 
 	/* Track a new broadcast when the ID changes. */
@@ -897,7 +907,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		scheduler->watchdog_deadline = 0;
 		scheduler->watchdog_gave_up = true;
 		obs_log(LOG_WARNING, "Broadcast %s did not go live after %d restarts; giving up", broadcast.id,
-			SCHED_WATCHDOG_MAX_RESTARTS);
+			scheduler->watchdog_restarts);
 		set_status(scheduler, "Stream did not go live", broadcast_info);
 		return;
 	}
@@ -959,8 +969,10 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
 			return SCHED_RUNNER_NONE;
 
+		/* A STOP queued during the delay cancels the restart. */
 		runner_clear_restart(runner);
-		scheduler_consume_action(scheduler);
+		if (scheduler_consume_action(scheduler) == SCHED_ACTION_STOP)
+			return SCHED_RUNNER_NONE;
 		return SCHED_RUNNER_START_AFTER_RESTART;
 	}
 
