@@ -23,6 +23,10 @@
 #define sched_atomic_store(ptr, val) \
 	InterlockedExchange((volatile long *)(ptr), (long)(val))
 
+/* Store desired when *ptr equals expected; true when it stored. */
+#define sched_atomic_cas(ptr, expected, desired) \
+	(InterlockedCompareExchange((volatile long *)(ptr), (long)(desired), (long)(expected)) == (long)(expected))
+
 #else
 
 #define sched_atomic_exchange(ptr, val) \
@@ -33,5 +37,9 @@
 
 #define sched_atomic_store(ptr, val) \
 	__atomic_store_n(ptr, val, __ATOMIC_RELEASE)
+
+/* Store desired when *ptr equals expected; true when it stored. */
+#define sched_atomic_cas(ptr, expected, desired) \
+	__sync_bool_compare_and_swap(ptr, expected, desired)
 
 #endif

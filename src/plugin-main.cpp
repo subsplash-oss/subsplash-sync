@@ -214,8 +214,8 @@ static void on_action_tick()
 		[[fallthrough]];
 	case SCHED_RUNNER_RESTART_WAIT:
 		obs_log(LOG_INFO,
-			"Auto-stopped streaming for broadcast transition, "
-			"will restart in %ds after cleanup completes",
+			"Auto-stopped streaming for a restart or broadcast transition, "
+			"next start waits %ds after cleanup completes",
 			SCHED_RESTART_DELAY_SEC);
 		break;
 	case SCHED_RUNNER_NONE:
