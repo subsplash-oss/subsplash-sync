@@ -7,6 +7,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdbool.h>
 
 typedef void CURL;
 
@@ -32,6 +33,7 @@ typedef enum {
 	CURLOPT_NOSIGNAL = 99,
 	CURLOPT_XFERINFODATA = 10057,
 	CURLOPT_XFERINFOFUNCTION = 20219,
+	CURLOPT_USERAGENT = 10018,
 } CURLoption;
 
 typedef enum {
@@ -62,3 +64,5 @@ void curl_slist_free_all(struct curl_slist *list);
 
 void stub_reset(void);
 void stub_enqueue_response(long http_code, const char *body);
+const char *stub_last_user_agent(void);
+bool stub_header_contains(const char *header);

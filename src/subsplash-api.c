@@ -66,12 +66,28 @@ static int curl_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 
 static void apply_common_curl_opts(CURL *curl, subsplash_client_t *client)
 {
+	char user_agent[96];
+	const char *version = (PLUGIN_VERSION && PLUGIN_VERSION[0] != '\0') ? PLUGIN_VERSION : "0";
+
+	if (client && client->sync_enabled)
+		snprintf(user_agent, sizeof(user_agent), "subsplash-sync/%s; sync-enabled", version);
+	else
+		snprintf(user_agent, sizeof(user_agent), "subsplash-sync/%s", version);
+
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
 	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
 	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, client);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+}
+
+static struct curl_slist *append_sync_enabled_header(subsplash_client_t *client, struct curl_slist *headers)
+{
+	if (client && client->sync_enabled)
+		headers = curl_slist_append(headers, "X-Sap-Sync-Enabled: true");
+	return headers;
 }
 
 /* ------------------------------------------------------------------ */
@@ -163,6 +179,7 @@ static CURLcode perform_authenticated_get(subsplash_client_t *client, const char
 
 	struct curl_slist *headers = NULL;
 	headers = curl_slist_append(headers, auth_header);
+	headers = append_sync_enabled_header(client, headers);
 
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
@@ -232,6 +249,13 @@ bool subsplash_client_init(subsplash_client_t *client, const char *base_url, con
 /* subsplash_client_destroy                                           */
 /* ------------------------------------------------------------------ */
 
+void subsplash_client_set_sync_enabled(subsplash_client_t *client, bool enabled)
+{
+	if (!client)
+		return;
+	client->sync_enabled = enabled;
+}
+
 void subsplash_client_abort(subsplash_client_t *client)
 {
 	if (!client)
@@ -289,6 +313,7 @@ bool subsplash_client_authenticate(subsplash_client_t *client)
 
 	struct curl_slist *headers = NULL;
 	headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
+	headers = append_sync_enabled_header(client, headers);
 
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_POST, 1L);

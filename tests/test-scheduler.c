@@ -46,6 +46,12 @@ void subsplash_client_abort(subsplash_client_t *client)
 	(void)client;
 }
 
+void subsplash_client_set_sync_enabled(subsplash_client_t *client, bool enabled)
+{
+	(void)client;
+	(void)enabled;
+}
+
 int subsplash_client_fetch_broadcasts(subsplash_client_t *client, subsplash_broadcast_t *out)
 {
 	(void)client;

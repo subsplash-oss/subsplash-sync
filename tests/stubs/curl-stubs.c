@@ -9,6 +9,7 @@
 #include "curl/curl.h"
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -27,6 +28,9 @@ static struct {
 static int g_response_count = 0;
 static int g_response_index = 0;
 static long g_last_http_code = 200;
+static char g_user_agent[128];
+static char g_headers[8][256];
+static int g_header_count;
 
 void stub_reset(void)
 {
@@ -35,6 +39,8 @@ void stub_reset(void)
 	g_write_cb = NULL;
 	g_write_data = NULL;
 	g_last_http_code = 200;
+	g_user_agent[0] = '\0';
+	g_header_count = 0;
 }
 
 void stub_enqueue_response(long http_code, const char *body)
@@ -44,6 +50,24 @@ void stub_enqueue_response(long http_code, const char *body)
 		g_responses[g_response_count].body = body;
 		g_response_count++;
 	}
+}
+
+const char *stub_last_user_agent(void)
+{
+	return g_user_agent;
+}
+
+bool stub_header_contains(const char *header)
+{
+	int i;
+
+	if (!header)
+		return false;
+	for (i = 0; i < g_header_count; i++) {
+		if (strcmp(g_headers[i], header) == 0)
+			return true;
+	}
+	return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -71,6 +95,18 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...)
 		g_write_cb = va_arg(ap, curl_write_callback);
 	else if (option == CURLOPT_WRITEDATA)
 		g_write_data = va_arg(ap, void *);
+	else if (option == CURLOPT_USERAGENT) {
+		const char *user_agent = va_arg(ap, const char *);
+		snprintf(g_user_agent, sizeof(g_user_agent), "%s", user_agent ? user_agent : "");
+	} else if (option == CURLOPT_HTTPHEADER) {
+		struct curl_slist *list = va_arg(ap, struct curl_slist *);
+		g_header_count = 0;
+		while (list && g_header_count < 8) {
+			snprintf(g_headers[g_header_count], sizeof(g_headers[0]), "%s", list->data ? list->data : "");
+			g_header_count++;
+			list = list->next;
+		}
+	}
 	va_end(ap);
 	return CURLE_OK;
 }

@@ -470,6 +470,30 @@ static void test_build_token_post_fields_truncation(void **state)
 	assert_false(ok);
 }
 
+static void test_requests_name_sync_and_mark_enabled_only_when_set(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	init_client(&client);
+
+	stub_reset();
+	stub_enqueue_response(200, fake_token_json);
+	assert_true(subsplash_client_authenticate(&client));
+	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0");
+	assert_false(stub_header_contains("X-Sap-Sync-Enabled: true"));
+
+	subsplash_client_set_sync_enabled(&client, true);
+	client.access_token[0] = '\0';
+	client.token_expiry = 0;
+	stub_reset();
+	stub_enqueue_response(200, fake_token_json);
+	assert_true(subsplash_client_authenticate(&client));
+	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0; sync-enabled");
+	assert_true(stub_header_contains("X-Sap-Sync-Enabled: true"));
+
+	subsplash_client_destroy(&client);
+}
+
 /* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
@@ -503,6 +527,7 @@ int main(void)
 		cmocka_unit_test(test_fetch_by_id_returns_auth_error_on_403),
 		cmocka_unit_test(test_fetch_by_id_returns_not_found_on_404),
 		cmocka_unit_test(test_test_connection_surfaces_auth_error),
+		cmocka_unit_test(test_requests_name_sync_and_mark_enabled_only_when_set),
 		/* auth POST body construction */
 		cmocka_unit_test(test_build_token_post_fields_plain),
 		cmocka_unit_test(test_build_token_post_fields_encodes_special_chars),
