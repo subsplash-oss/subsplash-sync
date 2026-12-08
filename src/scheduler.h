@@ -68,6 +68,12 @@ typedef enum {
 #define SCHED_RESTART_DELAY_SEC 30
 
 /*
+ * During an API outage, a transition may start the new broadcast from
+ * cached data no older than this.
+ */
+#define SCHED_TRANSITION_FAILOPEN_MAX_AGE_SEC 180
+
+/*
  * Auto-start fires this many seconds after the start-lead trigger so the
  * publish does not land on the :00 minute boundary.
  */
@@ -149,6 +155,15 @@ typedef struct {
 	 */
 	time_t cached_start_epoch;
 	time_t cached_end_epoch;
+
+	/*
+	 * Time and status of the last fetch that returned a broadcast. Used
+	 * to start a transition when the API is unavailable. Poll-thread owned.
+	 */
+	time_t last_fetch_ok_epoch;
+	bool cached_scheduled;
+	bool cached_live;
+	bool cached_simulated_live;
 
 	/* Retry backoff state for transient API failures. */
 	int consecutive_failures;

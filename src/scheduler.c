@@ -84,6 +84,10 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->acted_broadcast_id[0] = '\0';
 	scheduler->cached_start_epoch = 0;
 	scheduler->cached_end_epoch = 0;
+	scheduler->last_fetch_ok_epoch = 0;
+	scheduler->cached_scheduled = false;
+	scheduler->cached_live = false;
+	scheduler->cached_simulated_live = false;
 	scheduler->consecutive_failures = 0;
 	scheduler->next_poll_epoch = 0;
 	scheduler->first_poll_done = 0;
@@ -647,6 +651,41 @@ static void withdraw_simulated_start(scheduler_t *scheduler, const subsplash_bro
 	scheduler->output_retry_pending = false;
 }
 
+/*
+ * Fail open during an API outage: start the new broadcast of a transition
+ * from fresh cached data when that broadcast should stream now.
+ */
+static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
+{
+	if (!scheduler->transition_restart || scheduler->acted_started || scheduler->acted_stopped)
+		return false;
+	if (scheduler->user_stopped || sched_atomic_load(&scheduler->user_stop_latched))
+		return false;
+	if (scheduler->last_fetch_ok_epoch <= 0 ||
+	    now - scheduler->last_fetch_ok_epoch > SCHED_TRANSITION_FAILOPEN_MAX_AGE_SEC)
+		return false;
+	if (!(scheduler->cached_scheduled || scheduler->cached_live) || scheduler->cached_simulated_live)
+		return false;
+
+	time_t trigger_start =
+		scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
+	if (now < trigger_start || now >= scheduler->cached_end_epoch)
+		return false;
+
+	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
+	obs_log(LOG_INFO, "API unavailable; starting broadcast %s from cached data after transition",
+		scheduler->acted_broadcast_id);
+	if (!scheduler->cached_live) {
+		time_t arm_from = now > scheduler->cached_start_epoch ? now : scheduler->cached_start_epoch;
+		scheduler->watchdog_deadline = arm_from + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+		scheduler->watchdog_restarts = 0;
+	}
+	scheduler->transition_restart = false;
+	scheduler->acted_started = true;
+	set_status(scheduler, "API unavailable — starting broadcast from cached data", NULL);
+	return true;
+}
+
 static void scheduler_poll_once(scheduler_t *scheduler)
 {
 	bool event_status = scheduler_process_events(scheduler);
@@ -667,6 +706,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		check_cached_stop(scheduler, time(NULL));
 		if (retry_due && fire_output_retry(scheduler))
 			return;
+		if (start_transition_from_cache(scheduler, time(NULL)))
+			return;
 		set_status_keep_activity(scheduler, "Not authorized — check your App Key",
 					 "Check your client role and App Key");
 		return;
@@ -683,6 +724,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		check_cached_stop(scheduler, time(NULL));
 		if (retry_due && fire_output_retry(scheduler))
 			return;
+		if (start_transition_from_cache(scheduler, time(NULL)))
+			return;
 		set_status_keep_activity(scheduler, "Connection problem — check your internet (retrying)", NULL);
 		return;
 	}
@@ -691,6 +734,9 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 
 	if (fetch_result == SUBSPLASH_FETCH_NO_DATA || !broadcast.valid) {
 		bool retry_blocked = false;
+
+		/* The tracked broadcast is no longer listed, so its cache is stale. */
+		scheduler->last_fetch_ok_epoch = 0;
 
 		/*
 		 * No broadcasts in the window. If we were tracking one,
@@ -761,6 +807,11 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	bool is_live = strcmp(broadcast.status, "live") == 0;
 	bool is_terminal = strcmp(broadcast.status, "ended") == 0 || strcmp(broadcast.status, "never-happened") == 0 ||
 			   strcmp(broadcast.status, "on-demand") == 0;
+
+	scheduler->last_fetch_ok_epoch = now;
+	scheduler->cached_scheduled = is_scheduled;
+	scheduler->cached_live = is_live;
+	scheduler->cached_simulated_live = broadcast.simulated_live;
 
 	/*
 	 * A due output retry is stale once the tracked broadcast is live,

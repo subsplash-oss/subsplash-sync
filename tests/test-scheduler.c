@@ -2532,9 +2532,9 @@ static void test_runner_transition_outside_window_no_start(void **state)
 	destroy_test_scheduler(&s);
 }
 
-static void test_runner_transition_api_error_no_start(void **state)
+/* An outage after a transition starts the new broadcast from fresh cache. */
+static void check_transition_failopen_starts(int fetch_error)
 {
-	(void)state;
 	scheduler_t s;
 	sched_runner_t r;
 	init_runner_test(&s, &r);
@@ -2542,10 +2542,56 @@ static void test_runner_transition_api_error_no_start(void **state)
 
 	start_then_transition(&s, &r, "bc-ta1", "bc-ta2", false, 1000);
 
-	/* The API fails during the delay, so the new broadcast is unconfirmed. */
+	mock_fetch_result = fetch_error;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_true(s.acted_started);
+	assert_false(s.transition_restart);
+	assert_string_equal(s.status_text, "API unavailable — starting broadcast from cached data");
+
+	/* The watchdog window includes the restart delay. */
+	time_t now = time(NULL);
+	assert_true(s.watchdog_deadline >= now - 2 + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+	assert_true(s.watchdog_deadline <= now + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	/* Later failed polls do not start it again. */
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_transition_api_error_starts_from_cache(void **state)
+{
+	(void)state;
+	check_transition_failopen_starts(SUBSPLASH_FETCH_API_ERROR);
+}
+
+static void test_runner_transition_auth_error_starts_from_cache(void **state)
+{
+	(void)state;
+	check_transition_failopen_starts(SUBSPLASH_FETCH_AUTH_ERROR);
+}
+
+static void test_runner_transition_api_error_stale_cache_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_transition(&s, &r, "bc-tg1", "bc-tg2", false, 1000);
+	s.last_fetch_ok_epoch = time(NULL) - SCHED_TRANSITION_FAILOPEN_MAX_AGE_SEC - 1;
+
 	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
 	scheduler_poll_once(&s);
 	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_false(s.acted_started);
 	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
 
 	/* The API recovers and the new broadcast starts. */
@@ -2553,6 +2599,100 @@ static void test_runner_transition_api_error_no_start(void **state)
 	scheduler_poll_once(&s);
 	assert_int_equal(s.action, SCHED_ACTION_START);
 	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC + 5, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_transition_api_error_simulated_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_transition(&s, &r, "bc-tv1", "bc-tv2", true, 1000);
+	assert_true(s.cached_simulated_live);
+
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_transition_api_error_outside_window_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_transition(&s, &r, "bc-tz1", "bc-tz2", false, 1000);
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+	time_t start = s.cached_start_epoch;
+
+	/* Before the start trigger. */
+	s.cached_start_epoch = time(NULL) + 600;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	/* At or after the end. */
+	s.cached_start_epoch = start;
+	s.cached_end_epoch = time(NULL);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_false(s.acted_started);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_transition_api_error_after_user_stop_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_transition(&s, &r, "bc-tk1", "bc-tk2", false, 1000);
+
+	/* The user stops during the delay, then the API fails. */
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_USER);
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+	scheduler_poll_once(&s);
+	assert_true(s.user_stopped);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_transition_api_error_after_list_drop_no_start(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	start_then_transition(&s, &r, "bc-tj1", "bc-tj2", false, 1000);
+
+	/* The new broadcast drops from the list, then the API fails. */
+	mock_fetch_result = SUBSPLASH_FETCH_NO_DATA;
+	memset(&mock_broadcast, 0, sizeof(mock_broadcast));
+	mock_by_id_result = SUBSPLASH_FETCH_NOT_FOUND;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.last_fetch_ok_epoch, 0);
+
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_NONE);
 
 	destroy_test_scheduler(&s);
 }
@@ -2828,7 +2968,13 @@ int main(void)
 		cmocka_unit_test(test_runner_transition_deleted_after_start_no_start),
 		cmocka_unit_test(test_runner_transition_ended_no_start),
 		cmocka_unit_test(test_runner_transition_outside_window_no_start),
-		cmocka_unit_test(test_runner_transition_api_error_no_start),
+		cmocka_unit_test(test_runner_transition_api_error_starts_from_cache),
+		cmocka_unit_test(test_runner_transition_auth_error_starts_from_cache),
+		cmocka_unit_test(test_runner_transition_api_error_stale_cache_no_start),
+		cmocka_unit_test(test_runner_transition_api_error_simulated_no_start),
+		cmocka_unit_test(test_runner_transition_api_error_outside_window_no_start),
+		cmocka_unit_test(test_runner_transition_api_error_after_user_stop_no_start),
+		cmocka_unit_test(test_runner_transition_api_error_after_list_drop_no_start),
 		cmocka_unit_test(test_runner_transition_user_stop_in_delay_keeps_stopped),
 		cmocka_unit_test(test_runner_transition_user_stop_before_tick_keeps_stopped),
 		cmocka_unit_test(test_runner_transition_user_stop_after_start_queued),
