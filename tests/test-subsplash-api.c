@@ -211,7 +211,7 @@ static const char *fake_token_json = "{\"access_token\":\"tok\",\"expires_in\":3
 
 static void init_client(subsplash_client_t *c)
 {
-	subsplash_client_init(c, "https://test.example.com", "cid", "csecret", "MYAPP");
+	subsplash_client_init(c, "https://test.example.com", "cid", "csecret", "MYAPP", false);
 	c->token_expiry = 0;
 }
 
@@ -470,6 +470,60 @@ static void test_build_token_post_fields_truncation(void **state)
 	assert_false(ok);
 }
 
+static void test_requests_name_sync_and_mark_enabled_only_when_set(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	init_client(&client);
+
+	stub_reset();
+	stub_enqueue_response(200, fake_token_json);
+	assert_true(subsplash_client_authenticate(&client));
+	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0");
+	assert_false(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
+
+	subsplash_client_set_sync_enabled(&client, true);
+	client.access_token[0] = '\0';
+	client.token_expiry = 0;
+	stub_reset();
+	stub_enqueue_response(200, fake_token_json);
+	assert_true(subsplash_client_authenticate(&client));
+	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0; sync-enabled");
+	assert_true(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
+
+	subsplash_client_destroy(&client);
+}
+
+static void test_broadcast_get_marks_enabled_only_when_set(void **state)
+{
+	(void)state;
+	const char *broadcasts = "{\"_embedded\":{\"broadcasts\":["
+				 "{\"id\":\"next-1\",\"start_at\":\"2026-06-08T11:00:00Z\","
+				 "\"end_at\":\"2026-06-08T12:00:00Z\",\"status\":\"scheduled\","
+				 "\"simulated_live\":false}]}}";
+	subsplash_client_t client;
+	subsplash_broadcast_t b;
+
+	init_client(&client);
+	snprintf(client.access_token, sizeof(client.access_token), "tok");
+	client.token_expiry = time(NULL) + 3600;
+
+	stub_reset();
+	stub_enqueue_response(200, broadcasts);
+	assert_int_equal(subsplash_client_fetch_broadcasts(&client, &b), SUBSPLASH_FETCH_OK);
+	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0");
+	assert_false(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
+
+	subsplash_client_set_sync_enabled(&client, true);
+	stub_reset();
+	stub_enqueue_response(200, broadcasts);
+	assert_int_equal(subsplash_client_fetch_broadcasts(&client, &b), SUBSPLASH_FETCH_OK);
+	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0; sync-enabled");
+	assert_true(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
+
+	subsplash_client_destroy(&client);
+}
+
 /* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
@@ -503,6 +557,8 @@ int main(void)
 		cmocka_unit_test(test_fetch_by_id_returns_auth_error_on_403),
 		cmocka_unit_test(test_fetch_by_id_returns_not_found_on_404),
 		cmocka_unit_test(test_test_connection_surfaces_auth_error),
+		cmocka_unit_test(test_requests_name_sync_and_mark_enabled_only_when_set),
+		cmocka_unit_test(test_broadcast_get_marks_enabled_only_when_set),
 		/* auth POST body construction */
 		cmocka_unit_test(test_build_token_post_fields_plain),
 		cmocka_unit_test(test_build_token_post_fields_encodes_special_chars),

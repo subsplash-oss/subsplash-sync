@@ -64,14 +64,42 @@ static int curl_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 /* the progress callback lets shutdown abort an in-flight request.    */
 /* ------------------------------------------------------------------ */
 
-static void apply_common_curl_opts(CURL *curl, subsplash_client_t *client)
+static void apply_common_curl_opts(CURL *curl, subsplash_client_t *client, bool sync_enabled)
 {
+	char user_agent[96];
+	const char *version = (PLUGIN_VERSION && PLUGIN_VERSION[0] != '\0') ? PLUGIN_VERSION : "0";
+
+	if (sync_enabled)
+		snprintf(user_agent, sizeof(user_agent), "subsplash-sync/%s; sync-enabled", version);
+	else
+		snprintf(user_agent, sizeof(user_agent), "subsplash-sync/%s", version);
+
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
 	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
 	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, client);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+}
+
+static bool read_sync_enabled(subsplash_client_t *client)
+{
+	bool enabled = false;
+
+	if (!client || !client->initialized)
+		return false;
+	pthread_mutex_lock(&client->token_lock);
+	enabled = client->sync_enabled;
+	pthread_mutex_unlock(&client->token_lock);
+	return enabled;
+}
+
+static struct curl_slist *append_sync_enabled_header(bool sync_enabled, struct curl_slist *headers)
+{
+	if (sync_enabled)
+		headers = curl_slist_append(headers, "X-Subsplash-Sync-Enabled: true");
+	return headers;
 }
 
 /* ------------------------------------------------------------------ */
@@ -158,18 +186,20 @@ static CURLcode perform_authenticated_get(subsplash_client_t *client, const char
 	if (!curl)
 		return CURLE_FAILED_INIT;
 
+	bool sync_enabled = read_sync_enabled(client);
 	char auth_header[SUBSPLASH_MAX_TOKEN + 32];
 	snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", client->access_token);
 
 	struct curl_slist *headers = NULL;
 	headers = curl_slist_append(headers, auth_header);
+	headers = append_sync_enabled_header(sync_enabled, headers);
 
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
-	apply_common_curl_opts(curl, client);
+	apply_common_curl_opts(curl, client, sync_enabled);
 
 	CURLcode result = curl_easy_perform(curl);
 
@@ -211,7 +241,7 @@ static bool build_token_post_fields(CURL *curl, char *out, size_t out_size, cons
 /* ------------------------------------------------------------------ */
 
 bool subsplash_client_init(subsplash_client_t *client, const char *base_url, const char *client_id,
-			   const char *client_secret, const char *app_key)
+			   const char *client_secret, const char *app_key, bool sync_enabled)
 {
 	if (!client || !base_url || !client_id || !client_secret || !app_key)
 		return false;
@@ -225,12 +255,24 @@ bool subsplash_client_init(subsplash_client_t *client, const char *base_url, con
 
 	pthread_mutex_init(&client->token_lock, NULL);
 	client->initialized = true;
+	pthread_mutex_lock(&client->token_lock);
+	client->sync_enabled = sync_enabled;
+	pthread_mutex_unlock(&client->token_lock);
 	return true;
 }
 
 /* ------------------------------------------------------------------ */
 /* subsplash_client_destroy                                           */
 /* ------------------------------------------------------------------ */
+
+void subsplash_client_set_sync_enabled(subsplash_client_t *client, bool enabled)
+{
+	if (!client || !client->initialized)
+		return;
+	pthread_mutex_lock(&client->token_lock);
+	client->sync_enabled = enabled;
+	pthread_mutex_unlock(&client->token_lock);
+}
 
 void subsplash_client_abort(subsplash_client_t *client)
 {
@@ -287,8 +329,10 @@ bool subsplash_client_authenticate(subsplash_client_t *client)
 
 	struct curl_buf buf = {NULL, 0};
 
+	bool sync_enabled = client->sync_enabled;
 	struct curl_slist *headers = NULL;
 	headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
+	headers = append_sync_enabled_header(sync_enabled, headers);
 
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -296,7 +340,7 @@ bool subsplash_client_authenticate(subsplash_client_t *client)
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-	apply_common_curl_opts(curl, client);
+	apply_common_curl_opts(curl, client, sync_enabled);
 
 	CURLcode curl_result = curl_easy_perform(curl);
 

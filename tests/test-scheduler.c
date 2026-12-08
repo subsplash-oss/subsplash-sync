@@ -25,14 +25,17 @@ static subsplash_broadcast_t mock_broadcast;
 static int mock_by_id_result;
 static subsplash_broadcast_t mock_by_id_broadcast;
 
+static bool mock_sync_enabled;
+
 bool subsplash_client_init(subsplash_client_t *client, const char *base_url, const char *client_id,
-			   const char *client_secret, const char *app_key)
+			   const char *client_secret, const char *app_key, bool sync_enabled)
 {
 	(void)client;
 	(void)base_url;
 	(void)client_id;
 	(void)client_secret;
 	(void)app_key;
+	mock_sync_enabled = sync_enabled;
 	return true;
 }
 
@@ -44,6 +47,12 @@ void subsplash_client_destroy(subsplash_client_t *client)
 void subsplash_client_abort(subsplash_client_t *client)
 {
 	(void)client;
+}
+
+void subsplash_client_set_sync_enabled(subsplash_client_t *client, bool enabled)
+{
+	(void)client;
+	mock_sync_enabled = enabled;
 }
 
 int subsplash_client_fetch_broadcasts(subsplash_client_t *client, subsplash_broadcast_t *out)
@@ -606,6 +615,27 @@ static void test_poll_interval_event_far_away(void **state)
 	int interval = compute_poll_interval(&s);
 	assert_true(interval >= SCHED_POLL_IDLE_SEC && interval <= SCHED_POLL_IDLE_SEC * 5 / 4);
 
+	destroy_test_scheduler(&s);
+}
+
+static void test_scheduler_marks_sync_enabled_only_while_running(void **state)
+{
+	(void)state;
+	scheduler_t s;
+
+	reset_mocks();
+	init_test_scheduler(&s);
+	scheduler_configure(&s, "https://example.com", "id", "secret", "APPKEY1", 2, 2);
+	assert_false(mock_sync_enabled);
+
+	assert_true(scheduler_start(&s));
+	assert_true(mock_sync_enabled);
+
+	scheduler_configure(&s, "https://example.com", "id", "secret", "APPKEY1", 2, 2);
+	assert_true(mock_sync_enabled);
+
+	scheduler_stop(&s);
+	assert_false(mock_sync_enabled);
 	destroy_test_scheduler(&s);
 }
 
@@ -2315,6 +2345,7 @@ int main(void)
 		cmocka_unit_test(test_poll_interval_pending_stop_past_due),
 		cmocka_unit_test(test_poll_interval_not_started_ignores_end),
 		cmocka_unit_test(test_poll_interval_already_stopped_ignores_end),
+		cmocka_unit_test(test_scheduler_marks_sync_enabled_only_while_running),
 		/* start offset */
 		cmocka_unit_test(test_start_offset_delays_trigger),
 		cmocka_unit_test(test_start_offset_fires_at_trigger),

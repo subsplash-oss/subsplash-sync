@@ -66,7 +66,7 @@ bool scheduler_init(scheduler_t *scheduler)
 void scheduler_configure(scheduler_t *scheduler, const char *base_url, const char *client_id, const char *client_secret,
 			 const char *app_key, int start_lead_minutes, int stop_lag_minutes)
 {
-	subsplash_client_init(&scheduler->api, base_url, client_id, client_secret, app_key);
+	subsplash_client_init(&scheduler->api, base_url, client_id, client_secret, app_key, scheduler->running);
 	scheduler->start_lead_minutes = start_lead_minutes;
 	scheduler->stop_lag_minutes = stop_lag_minutes;
 }
@@ -99,9 +99,11 @@ bool scheduler_start(scheduler_t *scheduler)
 	sched_atomic_store(&scheduler->user_stop_event, 0);
 	sched_atomic_store(&scheduler->output_failure_event, 0);
 	sched_atomic_store(&scheduler->user_stop_latched, 0);
+	subsplash_client_set_sync_enabled(&scheduler->api, true);
 
 	if (pthread_create(&scheduler->thread, NULL, scheduler_thread_func, scheduler) != 0) {
 		scheduler->running = false;
+		subsplash_client_set_sync_enabled(&scheduler->api, false);
 		obs_log(LOG_ERROR, "Failed to create scheduler thread");
 		return false;
 	}
@@ -125,6 +127,7 @@ void scheduler_stop(scheduler_t *scheduler)
 
 	pthread_join(scheduler->thread, NULL);
 	scheduler->running = false;
+	subsplash_client_set_sync_enabled(&scheduler->api, false);
 
 	/* Clear the published next-poll time so a stopped scheduler doesn't
 	 * report a stale countdown. Safe after the join (worker is gone); taken
