@@ -563,7 +563,7 @@ void SchedulerPanel::StartConnectionCheck(bool collapse_on_success)
 		bool success = false;
 		QString text;
 
-		if (subsplash_client_init(&client, DEFAULT_BASE_URL, id.c_str(), secret.c_str(), app.c_str())) {
+		if (subsplash_client_init(&client, DEFAULT_BASE_URL, id.c_str(), secret.c_str(), app.c_str(), false)) {
 			char status_buf[256];
 			success = subsplash_client_test_connection(&client, status_buf, sizeof(status_buf));
 			text = QString::fromUtf8(status_buf);
