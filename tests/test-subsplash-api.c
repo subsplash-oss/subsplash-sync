@@ -480,7 +480,7 @@ static void test_requests_name_sync_and_mark_enabled_only_when_set(void **state)
 	stub_enqueue_response(200, fake_token_json);
 	assert_true(subsplash_client_authenticate(&client));
 	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0");
-	assert_false(stub_header_contains("X-Sap-Sync-Enabled: true"));
+	assert_false(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
 
 	subsplash_client_set_sync_enabled(&client, true);
 	client.access_token[0] = '\0';
@@ -489,7 +489,7 @@ static void test_requests_name_sync_and_mark_enabled_only_when_set(void **state)
 	stub_enqueue_response(200, fake_token_json);
 	assert_true(subsplash_client_authenticate(&client));
 	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0; sync-enabled");
-	assert_true(stub_header_contains("X-Sap-Sync-Enabled: true"));
+	assert_true(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
 
 	subsplash_client_destroy(&client);
 }
@@ -512,14 +512,14 @@ static void test_broadcast_get_marks_enabled_only_when_set(void **state)
 	stub_enqueue_response(200, broadcasts);
 	assert_int_equal(subsplash_client_fetch_broadcasts(&client, &b), SUBSPLASH_FETCH_OK);
 	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0");
-	assert_false(stub_header_contains("X-Sap-Sync-Enabled: true"));
+	assert_false(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
 
 	subsplash_client_set_sync_enabled(&client, true);
 	stub_reset();
 	stub_enqueue_response(200, broadcasts);
 	assert_int_equal(subsplash_client_fetch_broadcasts(&client, &b), SUBSPLASH_FETCH_OK);
 	assert_string_equal(stub_last_user_agent(), "subsplash-sync/0.0.0; sync-enabled");
-	assert_true(stub_header_contains("X-Sap-Sync-Enabled: true"));
+	assert_true(stub_header_contains("X-Subsplash-Sync-Enabled: true"));
 
 	subsplash_client_destroy(&client);
 }

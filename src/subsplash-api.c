@@ -98,7 +98,7 @@ static bool read_sync_enabled(subsplash_client_t *client)
 static struct curl_slist *append_sync_enabled_header(bool sync_enabled, struct curl_slist *headers)
 {
 	if (sync_enabled)
-		headers = curl_slist_append(headers, "X-Sap-Sync-Enabled: true");
+		headers = curl_slist_append(headers, "X-Subsplash-Sync-Enabled: true");
 	return headers;
 }
 
