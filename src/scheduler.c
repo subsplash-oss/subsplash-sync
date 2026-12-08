@@ -19,6 +19,10 @@
 
 static void scheduler_poll_once(scheduler_t *scheduler);
 static void *scheduler_thread_func(void *arg);
+static bool scheduler_process_events(scheduler_t *scheduler);
+static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now);
+static bool watchdog_give_up_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now);
+static bool output_retry_due(const scheduler_t *scheduler, time_t now);
 
 /* ------------------------------------------------------------------ */
 /* Jittered backoff: 2s, 4s, 8s ... capped at 60s.                   */
@@ -72,6 +76,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	if (scheduler->running)
 		return true;
 
+	sched_atomic_store(&scheduler->action, SCHED_ACTION_NONE);
 	scheduler->stop_requested = false;
 	scheduler->running = true;
 	scheduler->acted_started = false;
@@ -82,6 +87,18 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->consecutive_failures = 0;
 	scheduler->next_poll_epoch = 0;
 	scheduler->first_poll_done = 0;
+	scheduler->watchdog_deadline = 0;
+	scheduler->watchdog_restarts = 0;
+	scheduler->watchdog_gave_up = false;
+	scheduler->transition_restart = false;
+	scheduler->output_retry_pending = false;
+	scheduler->output_retry_at = 0;
+	scheduler->output_retry_count = 0;
+	scheduler->user_stopped = false;
+	scheduler->broadcast_live = false;
+	sched_atomic_store(&scheduler->user_stop_event, 0);
+	sched_atomic_store(&scheduler->output_failure_event, 0);
+	sched_atomic_store(&scheduler->user_stop_latched, 0);
 
 	if (pthread_create(&scheduler->thread, NULL, scheduler_thread_func, scheduler) != 0) {
 		scheduler->running = false;
@@ -131,7 +148,35 @@ void scheduler_destroy(scheduler_t *scheduler)
 
 long scheduler_consume_action(scheduler_t *scheduler)
 {
-	return sched_atomic_exchange(&scheduler->action, SCHED_ACTION_NONE);
+	long action = sched_atomic_exchange(&scheduler->action, SCHED_ACTION_NONE);
+
+	/*
+	 * A user stop cancels a start or restart queued just before it. The
+	 * action is still consumed so it cannot fire on a later tick.
+	 */
+	if (sched_atomic_load(&scheduler->user_stop_latched) &&
+	    (action == SCHED_ACTION_START || action == SCHED_ACTION_RESTART))
+		return SCHED_ACTION_NONE;
+
+	return action;
+}
+
+bool scheduler_user_stop_latched(scheduler_t *scheduler)
+{
+	return sched_atomic_load(&scheduler->user_stop_latched) != 0;
+}
+
+/*
+ * Classify an OBS output stop. A stop Sync requested is not a user stop.
+ * Any other stop is a user stop on success and a failure otherwise.
+ */
+sched_output_stop_t scheduler_classify_output_stop(bool sync_stop_requested, bool output_success)
+{
+	if (sync_stop_requested)
+		return SCHED_OUTPUT_STOP_SYNC;
+	if (output_success)
+		return SCHED_OUTPUT_STOP_USER;
+	return SCHED_OUTPUT_STOP_FAILURE;
 }
 
 void scheduler_wake(scheduler_t *scheduler)
@@ -139,6 +184,35 @@ void scheduler_wake(scheduler_t *scheduler)
 	pthread_mutex_lock(&scheduler->stop_mutex);
 	pthread_cond_signal(&scheduler->stop_cond);
 	pthread_mutex_unlock(&scheduler->stop_mutex);
+}
+
+/*
+ * Record an OBS output stop that Sync did not request. The poll thread
+ * drains the event and decides whether it is a user stop or a failure.
+ */
+void scheduler_note_user_stop(scheduler_t *scheduler)
+{
+	sched_atomic_store(&scheduler->user_stop_latched, 1);
+	sched_atomic_store(&scheduler->user_stop_event, 1);
+	scheduler_wake(scheduler);
+}
+
+void scheduler_note_output_failure(scheduler_t *scheduler)
+{
+	sched_atomic_store(&scheduler->output_failure_event, 1);
+	scheduler_wake(scheduler);
+}
+
+/* Output retry delay: 20s, 40s, 80s, then 120s for each later failure. */
+int compute_output_retry_delay(int retry_count)
+{
+	int delay = SCHED_OUTPUT_RETRY_SEC;
+
+	for (int i = 0; i < retry_count && delay < SCHED_OUTPUT_RETRY_MAX_SEC; i++)
+		delay *= 2;
+	if (delay > SCHED_OUTPUT_RETRY_MAX_SEC)
+		delay = SCHED_OUTPUT_RETRY_MAX_SEC;
+	return delay;
 }
 
 /* ------------------------------------------------------------------ */
@@ -153,7 +227,8 @@ int compute_poll_interval(const scheduler_t *scheduler)
 	if (scheduler->cached_start_epoch <= 0) {
 		interval = SCHED_POLL_IDLE_SEC;
 	} else {
-		time_t trigger = scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60);
+		time_t trigger =
+			scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
 		long secs_to_event = (long)(trigger - now);
 
 		if (secs_to_event <= 0) {
@@ -196,6 +271,40 @@ int compute_poll_interval(const scheduler_t *scheduler)
 				interval = SCHED_POLL_MIN_SEC;
 		} else if (secs_to_stop < interval) {
 			interval = (int)secs_to_stop;
+		}
+	}
+
+	/*
+	 * Wake in time for a scheduled output retry so the stream restarts
+	 * close to SCHED_OUTPUT_RETRY_SEC after the failure.
+	 */
+	if (scheduler->output_retry_pending && !scheduler->user_stopped && scheduler->acted_started &&
+	    !scheduler->acted_stopped && !scheduler->broadcast_live) {
+		long secs_to_retry = (long)(scheduler->output_retry_at - now);
+
+		if (secs_to_retry <= 0) {
+			if (interval > 1)
+				interval = 1;
+		} else if (secs_to_retry < interval) {
+			interval = (int)secs_to_retry;
+		}
+	}
+
+	/*
+	 * Wake in time for the watchdog deadline so a stream that never
+	 * reaches live is restarted close to SCHED_WATCHDOG_SEC after start.
+	 * A pending output retry holds the watchdog, and the retry clamp
+	 * above sets the wake time.
+	 */
+	if (scheduler->watchdog_deadline > 0 && !scheduler->watchdog_gave_up && scheduler->acted_started &&
+	    !scheduler->acted_stopped && !scheduler->output_retry_pending) {
+		long secs_to_watchdog = (long)(scheduler->watchdog_deadline - now);
+
+		if (secs_to_watchdog <= 0) {
+			if (interval > 1)
+				interval = 1;
+		} else if (secs_to_watchdog < interval) {
+			interval = (int)secs_to_watchdog;
 		}
 	}
 
@@ -263,8 +372,11 @@ static void *scheduler_thread_func(void *arg)
 #endif
 		ts.tv_sec += wait_sec;
 
+		/* Check stop_requested under the mutex so a stop signaled just
+		 * before the wait is not missed. */
 		pthread_mutex_lock(&scheduler->stop_mutex);
-		pthread_cond_timedwait(&scheduler->stop_cond, &scheduler->stop_mutex, &ts);
+		if (!scheduler->stop_requested)
+			pthread_cond_timedwait(&scheduler->stop_cond, &scheduler->stop_mutex, &ts);
 		pthread_mutex_unlock(&scheduler->stop_mutex);
 
 		if (scheduler->stop_requested)
@@ -317,6 +429,30 @@ static void set_status(scheduler_t *scheduler, const char *status, const char *b
 	pthread_mutex_unlock(&scheduler->lock);
 }
 
+/*
+ * Update the status line without replacing Last Event, so a restart,
+ * retry, or stop stays visible across routine polls. Last Event is still
+ * set when it is empty.
+ */
+static void set_status_keep_activity(scheduler_t *scheduler, const char *status, const char *broadcast_info)
+{
+	pthread_mutex_lock(&scheduler->lock);
+	bool has_activity = scheduler->last_activity[0] != '\0';
+	pthread_mutex_unlock(&scheduler->lock);
+
+	if (!has_activity) {
+		set_status(scheduler, status, broadcast_info);
+		return;
+	}
+
+	pthread_mutex_lock(&scheduler->lock);
+	snprintf(scheduler->status_text, sizeof(scheduler->status_text), "%s", status);
+	if (broadcast_info) {
+		snprintf(scheduler->next_broadcast_info, sizeof(scheduler->next_broadcast_info), "%s", broadcast_info);
+	}
+	pthread_mutex_unlock(&scheduler->lock);
+}
+
 /* ------------------------------------------------------------------ */
 /* Check the cached end time as a safety net when the API might be    */
 /* unreachable or the broadcast has dropped from list results.        */
@@ -336,15 +472,150 @@ static void check_cached_stop(scheduler_t *scheduler, time_t now)
 			scheduler->acted_broadcast_id);
 		sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 		scheduler->acted_stopped = true;
+		scheduler->watchdog_gave_up = false;
+		scheduler->output_retry_pending = false;
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Watchdog and output-retry decisions                                */
+/* ------------------------------------------------------------------ */
+
+/* A restart now would start the stream after the scheduled stop. */
+static bool restart_ends_after_stop(const scheduler_t *scheduler, time_t now)
+{
+	if (scheduler->cached_end_epoch <= 0)
+		return false;
+	return now + SCHED_RESTART_DELAY_SEC >= scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60);
+}
+
+/*
+ * The watchdog waits while an output retry is pending. The retry restarts
+ * the stream and gives it a full watchdog window.
+ */
+static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now)
+{
+	if (scheduler->watchdog_deadline <= 0 || scheduler->output_retry_pending)
+		return false;
+	if (!is_scheduled || simulated)
+		return false;
+	if (!scheduler->acted_started || scheduler->acted_stopped)
+		return false;
+	if (scheduler->watchdog_restarts >= SCHED_WATCHDOG_MAX_RESTARTS)
+		return false;
+	if (restart_ends_after_stop(scheduler, now))
+		return false;
+	return now >= scheduler->watchdog_deadline;
+}
+
+static bool watchdog_give_up_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now)
+{
+	if (scheduler->watchdog_deadline <= 0 || scheduler->output_retry_pending)
+		return false;
+	if (!is_scheduled || simulated)
+		return false;
+	if (!scheduler->acted_started || scheduler->acted_stopped)
+		return false;
+	if (scheduler->watchdog_restarts < SCHED_WATCHDOG_MAX_RESTARTS && !restart_ends_after_stop(scheduler, now))
+		return false;
+	return now >= scheduler->watchdog_deadline;
+}
+
+static bool output_retry_due(const scheduler_t *scheduler, time_t now)
+{
+	if (!scheduler->output_retry_pending)
+		return false;
+	if (scheduler->user_stopped)
+		return false;
+	if (!scheduler->acted_started || scheduler->acted_stopped)
+		return false;
+	if (scheduler->broadcast_live)
+		return false;
+	if (scheduler->cached_end_epoch > 0 && now >= scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60))
+		return false;
+	return now >= scheduler->output_retry_at;
+}
+
+/*
+ * Drain OBS output-stop events. A successful stop Sync did not request is a
+ * user stop; a failed one schedules an output retry. Returns true when a
+ * status was set so the caller does not overwrite it with "Monitoring".
+ */
+static bool scheduler_process_events(scheduler_t *scheduler)
+{
+	bool status_set = false;
+
+	if (sched_atomic_exchange(&scheduler->user_stop_event, 0)) {
+		if (scheduler->acted_started && !scheduler->acted_stopped) {
+			scheduler->user_stopped = true;
+			scheduler->acted_stopped = true;
+			scheduler->watchdog_deadline = 0;
+			scheduler->watchdog_gave_up = false;
+			scheduler->output_retry_pending = false;
+			obs_log(LOG_INFO, "User stopped the stream; watchdog and retry disabled for broadcast %s",
+				scheduler->acted_broadcast_id);
+			set_status(scheduler, "Stopped by user", NULL);
+			status_set = true;
+		} else {
+			/*
+			 * The stop was not for a stream Sync started for the
+			 * current broadcast, so it must not block a later START.
+			 */
+			sched_atomic_store(&scheduler->user_stop_latched, 0);
+		}
+	}
+
+	if (sched_atomic_exchange(&scheduler->output_failure_event, 0)) {
+		if (!scheduler->user_stopped && scheduler->acted_started && !scheduler->acted_stopped) {
+			int delay = compute_output_retry_delay(scheduler->output_retry_count);
+			scheduler->output_retry_count++;
+			scheduler->output_retry_pending = true;
+			scheduler->output_retry_at = time(NULL) + delay;
+			obs_log(LOG_WARNING, "OBS output failed; retrying stream in %ds", delay);
+			char retry_status[96];
+			snprintf(retry_status, sizeof(retry_status),
+				 "Output failed — retrying in %ds (turn off Sync to cancel)", delay);
+			set_status(scheduler, retry_status, NULL);
+			status_set = true;
+		}
+	}
+
+	return status_set;
 }
 
 /* ------------------------------------------------------------------ */
 /* Core poll logic                                                    */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Signal START for a due output retry. Returns false and signals nothing
+ * when a STOP is already queued for the broadcast.
+ */
+static bool fire_output_retry(scheduler_t *scheduler)
+{
+	scheduler->output_retry_pending = false;
+
+	if (scheduler->acted_stopped)
+		return false;
+
+	/*
+	 * The retried connection needs a full watchdog window before the
+	 * watchdog can restart it.
+	 */
+	if (scheduler->watchdog_deadline > 0 && !scheduler->watchdog_gave_up)
+		scheduler->watchdog_deadline = time(NULL) + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+
+	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
+	obs_log(LOG_INFO, "Retrying stream start for broadcast %s", scheduler->acted_broadcast_id);
+	set_status(scheduler, "Retrying stream start", NULL);
+	return true;
+}
+
 static void scheduler_poll_once(scheduler_t *scheduler)
 {
+	bool event_status = scheduler_process_events(scheduler);
+	bool retry_due = output_retry_due(scheduler, time(NULL));
+
 	subsplash_broadcast_t broadcast;
 	int fetch_result = subsplash_client_fetch_broadcasts(&scheduler->api, &broadcast);
 
@@ -358,7 +629,10 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		 * end time so STOP still fires if scheduled.
 		 */
 		check_cached_stop(scheduler, time(NULL));
-		set_status(scheduler, "Not authorized — check your App Key", "Check your client role and App Key");
+		if (retry_due && fire_output_retry(scheduler))
+			return;
+		set_status_keep_activity(scheduler, "Not authorized — check your App Key",
+					 "Check your client role and App Key");
 		return;
 	}
 
@@ -371,13 +645,17 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		 * end time so STOP still fires if scheduled.
 		 */
 		check_cached_stop(scheduler, time(NULL));
-		set_status(scheduler, "Connection problem — check your internet (retrying)", NULL);
+		if (retry_due && fire_output_retry(scheduler))
+			return;
+		set_status_keep_activity(scheduler, "Connection problem — check your internet (retrying)", NULL);
 		return;
 	}
 
 	scheduler->consecutive_failures = 0;
 
 	if (fetch_result == SUBSPLASH_FETCH_NO_DATA || !broadcast.valid) {
+		bool retry_blocked = false;
+
 		/*
 		 * No broadcasts in the window. If we were tracking one,
 		 * use GetOne to confirm its final status before giving up.
@@ -391,14 +669,19 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 				bool is_terminal = strcmp(tracked.status, "ended") == 0 ||
 						   strcmp(tracked.status, "never-happened") == 0 ||
 						   strcmp(tracked.status, "on-demand") == 0;
+				bool is_live = strcmp(tracked.status, "live") == 0;
 
 				if (is_terminal && !tracked.simulated_live && scheduler->acted_started) {
 					obs_log(LOG_INFO, "Signaling STOP: tracked broadcast %s is now %s", tracked.id,
 						tracked.status);
 					sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 					scheduler->acted_stopped = true;
+					scheduler->watchdog_gave_up = false;
+					scheduler->output_retry_pending = false;
 				}
-			} else if (by_id_result == SUBSPLASH_FETCH_NOT_FOUND && scheduler->acted_started) {
+				if (is_terminal || is_live)
+					retry_blocked = true;
+			} else if (by_id_result == SUBSPLASH_FETCH_NOT_FOUND) {
 				/*
 				 * A definitive 404 means the tracked broadcast was
 				 * deleted in Subsplash. Stop the stream we started
@@ -406,13 +689,25 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 				 * distinct from transient API errors, which stay
 				 * failure-open above.
 				 */
-				obs_log(LOG_INFO, "Signaling STOP: tracked broadcast %s was deleted",
-					scheduler->acted_broadcast_id);
-				sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
-				scheduler->acted_stopped = true;
+				retry_blocked = true;
+				if (scheduler->acted_started) {
+					obs_log(LOG_INFO, "Signaling STOP: tracked broadcast %s was deleted",
+						scheduler->acted_broadcast_id);
+					sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
+					scheduler->acted_stopped = true;
+					scheduler->watchdog_gave_up = false;
+					scheduler->output_retry_pending = false;
+				}
 			}
 
 			check_cached_stop(scheduler, time(NULL));
+		}
+
+		if (retry_due) {
+			if (retry_blocked)
+				scheduler->output_retry_pending = false;
+			else if (fire_output_retry(scheduler))
+				return;
 		}
 
 		scheduler->cached_start_epoch = 0;
@@ -421,11 +716,35 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	}
 
 	time_t now = time(NULL);
-	time_t trigger_start = broadcast.start_epoch - (scheduler->start_lead_minutes * 60);
+	time_t trigger_start = broadcast.start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
 	time_t trigger_stop = broadcast.end_epoch + (scheduler->stop_lag_minutes * 60);
+
+	bool is_scheduled = strcmp(broadcast.status, "scheduled") == 0;
+	bool is_live = strcmp(broadcast.status, "live") == 0;
+	bool is_terminal = strcmp(broadcast.status, "ended") == 0 || strcmp(broadcast.status, "never-happened") == 0 ||
+			   strcmp(broadcast.status, "on-demand") == 0;
+
+	/*
+	 * A due output retry is stale once the tracked broadcast is live,
+	 * terminal, or replaced by a different broadcast. Clear it instead of
+	 * starting a stream that no longer needs to run.
+	 */
+	if (retry_due) {
+		bool same_broadcast = strcmp(scheduler->acted_broadcast_id, broadcast.id) == 0;
+
+		if (!same_broadcast || is_live || is_terminal)
+			scheduler->output_retry_pending = false;
+		else if (fire_output_retry(scheduler))
+			return;
+	}
 
 	/* Track a new broadcast when the ID changes. */
 	if (strcmp(scheduler->acted_broadcast_id, broadcast.id) != 0) {
+		bool transition = false;
+
+		/* A new broadcast clears the user-stop latch. */
+		sched_atomic_store(&scheduler->user_stop_latched, 0);
+
 		/*
 		 * If we started streaming for the previous broadcast but
 		 * never stopped, the previous broadcast has dropped from the
@@ -452,6 +771,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 					"signaling RESTART",
 					scheduler->acted_broadcast_id, broadcast.id);
 				sched_atomic_exchange(&scheduler->action, SCHED_ACTION_RESTART);
+				transition = true;
 			} else {
 				/*
 				 * Previous broadcast ended; next broadcast is not
@@ -472,6 +792,14 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 
 		scheduler->acted_started = false;
 		scheduler->acted_stopped = false;
+		scheduler->watchdog_deadline = 0;
+		scheduler->watchdog_restarts = 0;
+		scheduler->watchdog_gave_up = false;
+		scheduler->transition_restart = transition;
+		scheduler->output_retry_pending = false;
+		scheduler->output_retry_count = 0;
+		scheduler->user_stopped = false;
+		scheduler->broadcast_live = false;
 		snprintf(scheduler->acted_broadcast_id, sizeof(scheduler->acted_broadcast_id), "%s", broadcast.id);
 		scheduler->cached_start_epoch = broadcast.start_epoch;
 		scheduler->cached_end_epoch = broadcast.end_epoch;
@@ -492,10 +820,23 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	scheduler->cached_start_epoch = broadcast.start_epoch;
 	scheduler->cached_end_epoch = broadcast.end_epoch;
 
-	bool is_scheduled = strcmp(broadcast.status, "scheduled") == 0;
-	bool is_live = strcmp(broadcast.status, "live") == 0;
-	bool is_terminal = strcmp(broadcast.status, "ended") == 0 || strcmp(broadcast.status, "never-happened") == 0 ||
-			   strcmp(broadcast.status, "on-demand") == 0;
+	/*
+	 * A live broadcast needs no watchdog or output retry. Disarm both so
+	 * a stream that goes live on the first try gets no extra stop or
+	 * restart.
+	 */
+	if (is_live) {
+		if (scheduler->watchdog_deadline > 0)
+			obs_log(LOG_INFO, "Broadcast %s is live; watchdog disarmed", broadcast.id);
+		scheduler->watchdog_deadline = 0;
+		scheduler->watchdog_restarts = 0;
+		scheduler->watchdog_gave_up = false;
+		scheduler->broadcast_live = true;
+		scheduler->output_retry_pending = false;
+		scheduler->output_retry_count = 0;
+	} else {
+		scheduler->broadcast_live = false;
+	}
 
 	/*
 	 * Early termination: broadcast was canceled or ended before the
@@ -507,6 +848,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			sched_atomic_exchange(&scheduler->action, SCHED_ACTION_STOP);
 		}
 		scheduler->acted_stopped = true;
+		scheduler->watchdog_gave_up = false;
+		scheduler->output_retry_pending = false;
 	}
 
 	/*
@@ -528,6 +871,14 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		} else {
 			sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 			obs_log(LOG_INFO, "Signaling START for broadcast %s", broadcast.id);
+			if (!is_live) {
+				time_t arm_from = now > broadcast.start_epoch ? now : broadcast.start_epoch;
+				if (scheduler->transition_restart)
+					arm_from += SCHED_RESTART_DELAY_SEC;
+				scheduler->watchdog_deadline = arm_from + SCHED_WATCHDOG_SEC;
+				scheduler->watchdog_restarts = 0;
+			}
+			scheduler->transition_restart = false;
 		}
 		scheduler->acted_started = true;
 	}
@@ -544,6 +895,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			obs_log(LOG_INFO, "Signaling STOP for broadcast %s (end time reached)", broadcast.id);
 		}
 		scheduler->acted_stopped = true;
+		scheduler->watchdog_gave_up = false;
+		scheduler->output_retry_pending = false;
 	}
 
 	char start_local[32], end_local[32];
@@ -552,5 +905,165 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	char broadcast_info[256];
 	snprintf(broadcast_info, sizeof(broadcast_info), "%s to %s [%s]%s", start_local, end_local, broadcast.status,
 		 broadcast.simulated_live ? " (simulated)" : "");
-	set_status(scheduler, "Monitoring", broadcast_info);
+
+	/*
+	 * Watchdog: restart a stream that has not reached live. After the
+	 * restart cap, report the failure instead of restarting again.
+	 */
+	if (watchdog_restart_due(scheduler, is_scheduled, broadcast.simulated_live, now)) {
+		scheduler->watchdog_restarts++;
+		scheduler->watchdog_deadline = now + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+		scheduler->output_retry_pending = false;
+		sched_atomic_exchange(&scheduler->action, SCHED_ACTION_RESTART);
+		obs_log(LOG_WARNING, "Broadcast %s did not go live; restarting stream (%d/%d)", broadcast.id,
+			scheduler->watchdog_restarts, SCHED_WATCHDOG_MAX_RESTARTS);
+		set_status(scheduler, "Restarting — stream did not go live", broadcast_info);
+		return;
+	}
+
+	if (watchdog_give_up_due(scheduler, is_scheduled, broadcast.simulated_live, now)) {
+		scheduler->watchdog_deadline = 0;
+		scheduler->watchdog_gave_up = true;
+		obs_log(LOG_WARNING, "Broadcast %s did not go live after %d restarts; giving up", broadcast.id,
+			scheduler->watchdog_restarts);
+		set_status(scheduler, "Stream did not go live", broadcast_info);
+		return;
+	}
+
+	/*
+	 * Keep the give-up status visible until the broadcast goes live, a
+	 * new broadcast is tracked, or the stream stops.
+	 */
+	if (scheduler->watchdog_gave_up) {
+		set_status_keep_activity(scheduler, "Stream did not go live", broadcast_info);
+	} else if (!event_status) {
+		set_status_keep_activity(scheduler, "Monitoring", broadcast_info);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Action runner (UI thread, except sched_runner_on_output_stop)      */
+/* ------------------------------------------------------------------ */
+
+void sched_runner_init(sched_runner_t *runner)
+{
+	memset(runner, 0, sizeof(*runner));
+}
+
+static void runner_request_sync_stop(sched_runner_t *runner, time_t now)
+{
+	runner->sync_stop_time = now;
+	sched_atomic_store(&runner->sync_stop_requested, 1);
+}
+
+static void runner_clear_restart(sched_runner_t *runner)
+{
+	sched_atomic_store(&runner->restart_pending, 0);
+	runner->restart_stream_fully_stopped = false;
+}
+
+sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active)
+{
+	/* Turning Sync off cancels a restart and forgets a Sync stop. */
+	if (!scheduler->running) {
+		runner_clear_restart(runner);
+		sched_atomic_store(&runner->sync_stop_requested, 0);
+		return SCHED_RUNNER_NONE;
+	}
+
+	/*
+	 * A user stop cancels any queued start or restart and any restart
+	 * delay for the current broadcast.
+	 */
+	if (scheduler_user_stop_latched(scheduler))
+		runner_clear_restart(runner);
+
+	/* A stop that never produced a stop signal (the stream was already
+	 * stopped) must not swallow a later user stop. */
+	if (sched_atomic_load(&runner->sync_stop_requested) && !streaming_active && (now - runner->sync_stop_time) > 10)
+		sched_atomic_store(&runner->sync_stop_requested, 0);
+
+	if (sched_atomic_load(&runner->restart_pending)) {
+		if (!runner->restart_stream_fully_stopped)
+			return SCHED_RUNNER_NONE;
+		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
+			return SCHED_RUNNER_NONE;
+
+		/*
+		 * A STOP queued during the delay cancels the restart. It still
+		 * stops a stream the user started during the delay.
+		 */
+		runner_clear_restart(runner);
+		if (scheduler_consume_action(scheduler) == SCHED_ACTION_STOP) {
+			if (!streaming_active)
+				return SCHED_RUNNER_NONE;
+			runner_request_sync_stop(runner, now);
+			return SCHED_RUNNER_STOP;
+		}
+		return SCHED_RUNNER_START_AFTER_RESTART;
+	}
+
+	long action = scheduler_consume_action(scheduler);
+	if (action == SCHED_ACTION_START)
+		return SCHED_RUNNER_START;
+
+	if (action == SCHED_ACTION_STOP) {
+		runner_request_sync_stop(runner, now);
+		return SCHED_RUNNER_STOP;
+	}
+
+	if (action == SCHED_ACTION_RESTART) {
+		runner->restart_stop_time = now;
+		sched_atomic_store(&runner->restart_pending, 1);
+		if (streaming_active) {
+			runner->restart_stream_fully_stopped = false;
+			runner_request_sync_stop(runner, now);
+			return SCHED_RUNNER_STOP_FOR_RESTART;
+		}
+		/* The output already stopped (for example after a failed start),
+		 * so no STREAMING_STOPPED event will arrive. */
+		runner->restart_stream_fully_stopped = true;
+		return SCHED_RUNNER_RESTART_WAIT;
+	}
+
+	return SCHED_RUNNER_NONE;
+}
+
+/*
+ * Handle OBS_FRONTEND_EVENT_STREAMING_STOPPED. Returns true when the event
+ * starts the restart delay.
+ */
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now)
+{
+	if (!sched_atomic_load(&runner->restart_pending))
+		return false;
+
+	runner->restart_stream_fully_stopped = true;
+	runner->restart_stop_time = now;
+	return true;
+}
+
+/*
+ * Handle an OBS output stop. Runs on the OBS output thread. A stop Sync
+ * requested (STOP or RESTART) is not a user stop and schedules no retry.
+ * A successful stop is a user stop. A failure schedules an output retry,
+ * unless a restart is pending, because the restart starts the stream.
+ */
+sched_output_stop_t sched_runner_on_output_stop(sched_runner_t *runner, scheduler_t *scheduler, bool output_success)
+{
+	if (!scheduler->running)
+		return SCHED_OUTPUT_STOP_IGNORE;
+
+	bool sync_stop = sched_atomic_exchange(&runner->sync_stop_requested, 0) != 0;
+	sched_output_stop_t kind = scheduler_classify_output_stop(sync_stop, output_success);
+
+	if (kind == SCHED_OUTPUT_STOP_USER) {
+		scheduler_note_user_stop(scheduler);
+	} else if (kind == SCHED_OUTPUT_STOP_FAILURE) {
+		if (sched_atomic_load(&runner->restart_pending))
+			return SCHED_OUTPUT_STOP_FAILURE_IN_RESTART;
+		scheduler_note_output_failure(scheduler);
+	}
+
+	return kind;
 }

@@ -47,18 +47,74 @@ bool g_scheduler_enabled = false;
 static char g_config_path[512];
 static QTimer *g_action_timer = nullptr;
 
+/* Restart and Sync-stop state. See sched_runner_t in scheduler.h. */
+static sched_runner_t g_runner;
+
 /*
- * Restart state machine: after a RESTART action we stop the stream,
- * wait for OBS_FRONTEND_EVENT_STREAMING_STOPPED (full cleanup) plus
- * a safety delay, then start again.  Polling
- * obs_frontend_streaming_active() alone isn't safe -- OBS flips that
- * flag before the RTMP connect thread has exited, and starting a new
- * stream while the old thread is still tearing down causes a crash
- * inside obs-outputs (null-pointer memmove in the connect thread).
+ * Streaming output whose "stop" signal reports the output stop code. The
+ * pointer holds one reference from obs_frontend_get_streaming_output().
  */
-static bool g_restart_pending = false;
-static bool g_restart_stream_fully_stopped = false;
-static time_t g_restart_stop_time = 0;
+static obs_output_t *g_stream_output = nullptr;
+
+/*
+ * OBS reports the output stop code on the streaming output's "stop"
+ * signal. The runner decides what the stop means; this only logs it.
+ */
+static void on_output_stop(void *data, calldata_t *cd)
+{
+	(void)data;
+	int code = (int)calldata_int(cd, "code");
+
+	sched_output_stop_t kind = sched_runner_on_output_stop(&g_runner, &g_scheduler, code == OBS_OUTPUT_SUCCESS);
+
+	if (kind == SCHED_OUTPUT_STOP_USER)
+		obs_log(LOG_INFO, "Stream stopped by user; watchdog and retry disabled");
+	else if (kind == SCHED_OUTPUT_STOP_FAILURE_IN_RESTART)
+		obs_log(LOG_INFO, "OBS output stopped with error code %d during restart; restart already scheduled",
+			code);
+	else if (kind == SCHED_OUTPUT_STOP_FAILURE)
+		obs_log(LOG_WARNING, "OBS output stopped with error code %d; scheduling retry", code);
+}
+
+/*
+ * Bind the "stop" signal to the current streaming output. OBS creates the
+ * output lazily in SetupStreaming and replaces it when the output type
+ * changes, so rebind before each start. obs_frontend_get_streaming_output()
+ * returns a new reference; keep it while bound and release it on rebind or
+ * teardown.
+ */
+static void disconnect_output_signals(void);
+
+static void rebind_output_signals(void)
+{
+	obs_output_t *output = obs_frontend_get_streaming_output();
+
+	if (output == g_stream_output) {
+		if (output)
+			obs_output_release(output);
+		return;
+	}
+
+	disconnect_output_signals();
+
+	if (!output)
+		return;
+
+	g_stream_output = output;
+	signal_handler_t *handler = obs_output_get_signal_handler(output);
+	signal_handler_connect(handler, "stop", on_output_stop, nullptr);
+}
+
+static void disconnect_output_signals(void)
+{
+	if (!g_stream_output)
+		return;
+
+	signal_handler_t *handler = obs_output_get_signal_handler(g_stream_output);
+	signal_handler_disconnect(handler, "stop", on_output_stop, nullptr);
+	obs_output_release(g_stream_output);
+	g_stream_output = nullptr;
+}
 
 /* Exposed to scheduler-panel.cpp via extern "C" */
 extern "C" const char *sched_get_config_path(void)
@@ -136,41 +192,34 @@ static bool restore_dock_layout(QMainWindow *main_window)
 
 static void on_action_tick()
 {
-	if (!g_scheduler.running)
-		return;
+	/* Query OBS only while Sync runs, as the runner ignores the value
+	 * otherwise. */
+	bool streaming_active = g_scheduler.running && obs_frontend_streaming_active();
 
-	if (g_restart_pending) {
-		if (!g_restart_stream_fully_stopped)
-			return;
-
-		bool delay_elapsed = (time(NULL) - g_restart_stop_time) >= SCHED_RESTART_DELAY_SEC;
-
-		if (delay_elapsed) {
-			g_restart_pending = false;
-			g_restart_stream_fully_stopped = false;
-			scheduler_consume_action(&g_scheduler);
-			obs_frontend_streaming_start();
-			obs_log(LOG_INFO, "Auto-started streaming after restart delay");
-		}
-		return;
-	}
-
-	long action = scheduler_consume_action(&g_scheduler);
-	if (action == SCHED_ACTION_START) {
+	switch (sched_runner_tick(&g_runner, &g_scheduler, time(NULL), streaming_active)) {
+	case SCHED_RUNNER_START:
 		obs_frontend_streaming_start();
 		obs_log(LOG_INFO, "Auto-started streaming from schedule");
-	} else if (action == SCHED_ACTION_STOP) {
+		break;
+	case SCHED_RUNNER_START_AFTER_RESTART:
+		obs_frontend_streaming_start();
+		obs_log(LOG_INFO, "Auto-started streaming after restart delay");
+		break;
+	case SCHED_RUNNER_STOP:
 		obs_frontend_streaming_stop();
 		obs_log(LOG_INFO, "Auto-stopped streaming from schedule");
-	} else if (action == SCHED_ACTION_RESTART) {
+		break;
+	case SCHED_RUNNER_STOP_FOR_RESTART:
 		obs_frontend_streaming_stop();
-		g_restart_pending = true;
-		g_restart_stream_fully_stopped = false;
-		g_restart_stop_time = time(NULL);
+		[[fallthrough]];
+	case SCHED_RUNNER_RESTART_WAIT:
 		obs_log(LOG_INFO,
 			"Auto-stopped streaming for broadcast transition, "
 			"will restart in %ds after cleanup completes",
 			SCHED_RESTART_DELAY_SEC);
+		break;
+	case SCHED_RUNNER_NONE:
+		break;
 	}
 }
 
@@ -235,10 +284,14 @@ static void autostart_scheduler_if_enabled(void)
 
 static void on_frontend_event(enum obs_frontend_event event, void *)
 {
-	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && g_restart_pending) {
-		g_restart_stream_fully_stopped = true;
-		g_restart_stop_time = time(NULL);
+	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && sched_runner_on_streaming_stopped(&g_runner, time(NULL)))
 		obs_log(LOG_INFO, "Stream fully stopped, restart delay begins now");
+
+	/* Rebind before the output starts. OBS creates the output lazily in
+	 * SetupStreaming and replaces it when the output type changes. */
+	if (event == OBS_FRONTEND_EVENT_STREAMING_STARTING) {
+		rebind_output_signals();
+		return;
 	}
 
 	/* Persist the final dock layout on shutdown. The frontend API and main
@@ -247,11 +300,17 @@ static void on_frontend_event(enum obs_frontend_event event, void *)
 		auto *mw = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 		if (mw && mw->findChild<QDockWidget *>("subsplash-sync"))
 			save_dock_layout(mw);
+		disconnect_output_signals();
 		return;
 	}
 
 	if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		return;
+
+	/* Bind now if the output already exists; STREAMING_STARTING rebinds
+	 * after OBS creates or replaces it. Do not bind from obs_module_load():
+	 * the frontend API is not ready there, and the call crashes OBS. */
+	rebind_output_signals();
 
 	/* Auto-start the scheduler (if it was enabled last session) BEFORE building
 	 * the panel. The panel's LoadSettings() only runs a startup connection probe
@@ -291,6 +350,7 @@ bool obs_module_load(void)
 	obs_log(LOG_INFO, "plugin loaded (version %s)", PLUGIN_VERSION);
 
 	scheduler_init(&g_scheduler);
+	sched_runner_init(&g_runner);
 
 	/* Build the config directory and file paths */
 	char *config_dir = obs_module_config_path("");
@@ -328,6 +388,7 @@ void obs_module_unload(void)
 
 	obs_frontend_remove_dock("subsplash-sync");
 	obs_frontend_remove_event_callback(on_frontend_event, NULL);
+	disconnect_output_signals();
 	scheduler_destroy(&g_scheduler);
 
 	obs_log(LOG_INFO, "plugin unloaded");
