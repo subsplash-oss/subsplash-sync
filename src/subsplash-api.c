@@ -83,23 +83,49 @@ static void apply_common_curl_opts(CURL *curl, subsplash_client_t *client, bool 
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 }
 
-static bool read_sync_enabled(subsplash_client_t *client)
-{
-	bool enabled = false;
-
-	if (!client || !client->initialized)
-		return false;
-	pthread_mutex_lock(&client->token_lock);
-	enabled = client->sync_enabled;
-	pthread_mutex_unlock(&client->token_lock);
-	return enabled;
-}
-
 static struct curl_slist *append_sync_enabled_header(bool sync_enabled, struct curl_slist *headers)
 {
 	if (sync_enabled)
 		headers = curl_slist_append(headers, "X-Subsplash-Sync-Enabled: true");
 	return headers;
+}
+
+/* ------------------------------------------------------------------ */
+/* Request inputs, copied from the client under token_lock. A request */
+/* reads only its copy, so a settings update never tears a string it  */
+/* uses.                                                              */
+/* ------------------------------------------------------------------ */
+
+struct request_snapshot {
+	char base_url[SUBSPLASH_MAX_URL];
+	char client_id[SUBSPLASH_MAX_FIELD];
+	char client_secret[SUBSPLASH_MAX_FIELD];
+	char app_key[sizeof(((subsplash_client_t *)0)->app_key)];
+	char access_token[SUBSPLASH_MAX_TOKEN];
+	bool sync_enabled;
+	unsigned long settings_gen;
+};
+
+/* Returns true when the copy holds a cached token that has not expired. */
+static bool take_request_snapshot(subsplash_client_t *client, struct request_snapshot *snap)
+{
+	pthread_mutex_lock(&client->token_lock);
+
+	snprintf(snap->base_url, sizeof(snap->base_url), "%s", client->base_url);
+	snprintf(snap->client_id, sizeof(snap->client_id), "%s", client->client_id);
+	snprintf(snap->client_secret, sizeof(snap->client_secret), "%s", client->client_secret);
+	snprintf(snap->app_key, sizeof(snap->app_key), "%s", client->app_key);
+	snap->sync_enabled = client->sync_enabled;
+	snap->settings_gen = client->settings_gen;
+
+	bool token_valid = client->access_token[0] != '\0' && time(NULL) < client->token_expiry;
+	if (token_valid)
+		snprintf(snap->access_token, sizeof(snap->access_token), "%s", client->access_token);
+	else
+		snap->access_token[0] = '\0';
+
+	pthread_mutex_unlock(&client->token_lock);
+	return token_valid;
 }
 
 /* ------------------------------------------------------------------ */
@@ -179,16 +205,16 @@ static void parse_broadcast_json(obs_data_t *broadcast_obj, subsplash_broadcast_
 /* Perform an authenticated GET request and return the response body. */
 /* ------------------------------------------------------------------ */
 
-static CURLcode perform_authenticated_get(subsplash_client_t *client, const char *url, struct curl_buf *response,
-					  long *out_http_code)
+static CURLcode perform_authenticated_get(subsplash_client_t *client, const struct request_snapshot *snap,
+					  const char *url, struct curl_buf *response, long *out_http_code)
 {
 	CURL *curl = curl_easy_init();
 	if (!curl)
 		return CURLE_FAILED_INIT;
 
-	bool sync_enabled = read_sync_enabled(client);
+	bool sync_enabled = snap->sync_enabled;
 	char auth_header[SUBSPLASH_MAX_TOKEN + 32];
-	snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", client->access_token);
+	snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", snap->access_token);
 
 	struct curl_slist *headers = NULL;
 	headers = curl_slist_append(headers, auth_header);
@@ -262,6 +288,46 @@ bool subsplash_client_init(subsplash_client_t *client, const char *base_url, con
 }
 
 /* ------------------------------------------------------------------ */
+/* subsplash_client_update                                            */
+/* ------------------------------------------------------------------ */
+
+bool subsplash_client_update(subsplash_client_t *client, const char *base_url, const char *client_id,
+			     const char *client_secret, const char *app_key)
+{
+	if (!client || !client->initialized || !base_url || !client_id || !client_secret || !app_key)
+		return false;
+
+	/* Truncate as init does, so an unchanged value compares equal. */
+	char new_base_url[sizeof(client->base_url)];
+	char new_client_id[sizeof(client->client_id)];
+	char new_client_secret[sizeof(client->client_secret)];
+	char new_app_key[sizeof(client->app_key)];
+	snprintf(new_base_url, sizeof(new_base_url), "%s", base_url);
+	snprintf(new_client_id, sizeof(new_client_id), "%s", client_id);
+	snprintf(new_client_secret, sizeof(new_client_secret), "%s", client_secret);
+	snprintf(new_app_key, sizeof(new_app_key), "%s", app_key);
+
+	pthread_mutex_lock(&client->token_lock);
+
+	bool changed = strcmp(client->base_url, new_base_url) != 0 || strcmp(client->client_id, new_client_id) != 0 ||
+		       strcmp(client->client_secret, new_client_secret) != 0 ||
+		       strcmp(client->app_key, new_app_key) != 0;
+
+	if (changed) {
+		memcpy(client->base_url, new_base_url, sizeof(new_base_url));
+		memcpy(client->client_id, new_client_id, sizeof(new_client_id));
+		memcpy(client->client_secret, new_client_secret, sizeof(new_client_secret));
+		memcpy(client->app_key, new_app_key, sizeof(new_app_key));
+		client->access_token[0] = '\0';
+		client->token_expiry = 0;
+		client->settings_gen++;
+	}
+
+	pthread_mutex_unlock(&client->token_lock);
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* subsplash_client_destroy                                           */
 /* ------------------------------------------------------------------ */
 
@@ -296,40 +362,32 @@ void subsplash_client_destroy(subsplash_client_t *client)
 /* subsplash_client_authenticate                                      */
 /* ------------------------------------------------------------------ */
 
-bool subsplash_client_authenticate(subsplash_client_t *client)
+/*
+ * POST for a token with the credentials in the snapshot, and store it in the
+ * snapshot. token_lock is not held, so a settings update never waits on the
+ * network.
+ */
+static bool request_token(subsplash_client_t *client, struct request_snapshot *snap, int *out_expires_in)
 {
-	if (!client || !client->initialized)
-		return false;
-
-	pthread_mutex_lock(&client->token_lock);
-
-	if (client->access_token[0] != '\0' && time(NULL) < client->token_expiry) {
-		pthread_mutex_unlock(&client->token_lock);
-		return true;
-	}
-
 	char url[SUBSPLASH_MAX_URL + 64];
-	snprintf(url, sizeof(url), "%s/tokens/v1/token", client->base_url);
+	snprintf(url, sizeof(url), "%s/tokens/v1/token", snap->base_url);
 
 	CURL *curl = curl_easy_init();
 	if (!curl) {
 		obs_log(LOG_WARNING, "subsplash: curl_easy_init failed for auth");
-		pthread_mutex_unlock(&client->token_lock);
 		return false;
 	}
 
 	char post_fields[SUBSPLASH_MAX_FIELD * 3 + 128];
-	if (!build_token_post_fields(curl, post_fields, sizeof(post_fields), client->client_id,
-				     client->client_secret)) {
+	if (!build_token_post_fields(curl, post_fields, sizeof(post_fields), snap->client_id, snap->client_secret)) {
 		obs_log(LOG_WARNING, "subsplash: failed to build auth request body");
 		curl_easy_cleanup(curl);
-		pthread_mutex_unlock(&client->token_lock);
 		return false;
 	}
 
 	struct curl_buf buf = {NULL, 0};
 
-	bool sync_enabled = client->sync_enabled;
+	bool sync_enabled = snap->sync_enabled;
 	struct curl_slist *headers = NULL;
 	headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
 	headers = append_sync_enabled_header(sync_enabled, headers);
@@ -350,7 +408,6 @@ bool subsplash_client_authenticate(subsplash_client_t *client)
 	if (curl_result != CURLE_OK || !buf.data) {
 		obs_log(LOG_WARNING, "subsplash: auth request failed: %s", curl_easy_strerror(curl_result));
 		free(buf.data);
-		pthread_mutex_unlock(&client->token_lock);
 		return false;
 	}
 
@@ -359,7 +416,6 @@ bool subsplash_client_authenticate(subsplash_client_t *client)
 
 	if (!json) {
 		obs_log(LOG_WARNING, "subsplash: failed to parse auth JSON response");
-		pthread_mutex_unlock(&client->token_lock);
 		return false;
 	}
 
@@ -369,18 +425,48 @@ bool subsplash_client_authenticate(subsplash_client_t *client)
 	if (!token || token[0] == '\0') {
 		obs_log(LOG_WARNING, "subsplash: no access_token in auth response");
 		obs_data_release(json);
-		pthread_mutex_unlock(&client->token_lock);
 		return false;
 	}
 
-	snprintf(client->access_token, sizeof(client->access_token), "%s", token);
-	client->token_expiry = time(NULL) + expires_in - 60;
-
-	obs_log(LOG_INFO, "subsplash: authenticated, token expires in %ds", expires_in);
+	snprintf(snap->access_token, sizeof(snap->access_token), "%s", token);
+	*out_expires_in = expires_in;
 
 	obs_data_release(json);
-	pthread_mutex_unlock(&client->token_lock);
 	return true;
+}
+
+/*
+ * Copy the request inputs and make sure the copy holds a token. A token
+ * issued for settings that changed during the token request serves only
+ * this request and is not cached.
+ */
+static bool prepare_request(subsplash_client_t *client, struct request_snapshot *snap)
+{
+	if (!client || !client->initialized)
+		return false;
+
+	if (take_request_snapshot(client, snap))
+		return true;
+
+	int expires_in = 0;
+	if (!request_token(client, snap, &expires_in))
+		return false;
+
+	pthread_mutex_lock(&client->token_lock);
+	if (client->settings_gen == snap->settings_gen) {
+		snprintf(client->access_token, sizeof(client->access_token), "%s", snap->access_token);
+		client->token_expiry = time(NULL) + expires_in - 60;
+	}
+	pthread_mutex_unlock(&client->token_lock);
+
+	obs_log(LOG_INFO, "subsplash: authenticated, token expires in %ds", expires_in);
+	return true;
+}
+
+bool subsplash_client_authenticate(subsplash_client_t *client)
+{
+	struct request_snapshot snap;
+	return prepare_request(client, &snap);
 }
 
 /* ------------------------------------------------------------------ */
@@ -400,14 +486,15 @@ int subsplash_client_fetch_broadcasts(subsplash_client_t *client, subsplash_broa
 	memset(out, 0, sizeof(*out));
 	out->valid = false;
 
-	if (!subsplash_client_authenticate(client))
+	struct request_snapshot snap;
+	if (!prepare_request(client, &snap))
 		return SUBSPLASH_FETCH_API_ERROR;
 
 	CURL *escape_handle = curl_easy_init();
 	if (!escape_handle)
 		return SUBSPLASH_FETCH_API_ERROR;
 
-	char *encoded_app_key = curl_easy_escape(escape_handle, client->app_key, 0);
+	char *encoded_app_key = curl_easy_escape(escape_handle, snap.app_key, 0);
 
 	/*
 	 * The upcoming filter is optimised server-side for frequent polling.
@@ -421,14 +508,14 @@ int subsplash_client_fetch_broadcasts(subsplash_client_t *client, subsplash_broa
 		 "filter%%5Bapp_key%%5D=%s&"
 		 "filter%%5Bupcoming%%5D=true&"
 		 "page%%5Bsize%%5D=5",
-		 client->base_url, encoded_app_key ? encoded_app_key : client->app_key);
+		 snap.base_url, encoded_app_key ? encoded_app_key : snap.app_key);
 
 	curl_free(encoded_app_key);
 	curl_easy_cleanup(escape_handle);
 
 	struct curl_buf response = {NULL, 0};
 	long http_code = 0;
-	CURLcode curl_result = perform_authenticated_get(client, url, &response, &http_code);
+	CURLcode curl_result = perform_authenticated_get(client, &snap, url, &response, &http_code);
 
 	if (curl_result != CURLE_OK || !response.data) {
 		obs_log(LOG_WARNING, "subsplash: fetch broadcasts failed: %s", curl_easy_strerror(curl_result));
@@ -536,15 +623,16 @@ int subsplash_client_fetch_by_id(subsplash_client_t *client, const char *id, sub
 	memset(out, 0, sizeof(*out));
 	out->valid = false;
 
-	if (!subsplash_client_authenticate(client))
+	struct request_snapshot snap;
+	if (!prepare_request(client, &snap))
 		return SUBSPLASH_FETCH_API_ERROR;
 
 	char url[SUBSPLASH_MAX_URL + SUBSPLASH_MAX_ID + 32];
-	snprintf(url, sizeof(url), "%s/live/v1/broadcasts/%s", client->base_url, id);
+	snprintf(url, sizeof(url), "%s/live/v1/broadcasts/%s", snap.base_url, id);
 
 	struct curl_buf response = {NULL, 0};
 	long http_code = 0;
-	CURLcode curl_result = perform_authenticated_get(client, url, &response, &http_code);
+	CURLcode curl_result = perform_authenticated_get(client, &snap, url, &response, &http_code);
 
 	if (curl_result != CURLE_OK || !response.data) {
 		obs_log(LOG_WARNING, "subsplash: fetch broadcast %s failed: %s", id, curl_easy_strerror(curl_result));

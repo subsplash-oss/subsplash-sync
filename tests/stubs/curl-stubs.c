@@ -5,6 +5,10 @@
  * stub_enqueue_response() to queue up canned HTTP replies; each
  * curl_easy_perform() pops the next one and feeds it to the write
  * callback that subsplash-api.c registered via CURLOPT_WRITEFUNCTION.
+ * When the queue is empty, curl_easy_perform() returns the default
+ * response, if one is set.
+ *
+ * The stubs keep global state, so only one thread may make requests.
  */
 #include "curl/curl.h"
 
@@ -27,6 +31,9 @@ static struct {
 
 static int g_response_count = 0;
 static int g_response_index = 0;
+static long g_default_http_code = 0;
+static const char *g_default_body = NULL;
+static char g_url[1024];
 static long g_last_http_code = 200;
 static char g_user_agent[128];
 static char g_headers[8][256];
@@ -41,6 +48,20 @@ void stub_reset(void)
 	g_last_http_code = 200;
 	g_user_agent[0] = '\0';
 	g_header_count = 0;
+	g_default_http_code = 0;
+	g_default_body = NULL;
+	g_url[0] = '\0';
+}
+
+void stub_set_default_response(long http_code, const char *body)
+{
+	g_default_http_code = http_code;
+	g_default_body = body;
+}
+
+const char *stub_last_url(void)
+{
+	return g_url;
 }
 
 void stub_enqueue_response(long http_code, const char *body)
@@ -95,7 +116,10 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...)
 		g_write_cb = va_arg(ap, curl_write_callback);
 	else if (option == CURLOPT_WRITEDATA)
 		g_write_data = va_arg(ap, void *);
-	else if (option == CURLOPT_USERAGENT) {
+	else if (option == CURLOPT_URL) {
+		const char *url = va_arg(ap, const char *);
+		snprintf(g_url, sizeof(g_url), "%s", url ? url : "");
+	} else if (option == CURLOPT_USERAGENT) {
 		const char *user_agent = va_arg(ap, const char *);
 		snprintf(g_user_agent, sizeof(g_user_agent), "%s", user_agent ? user_agent : "");
 	} else if (option == CURLOPT_HTTPHEADER) {
@@ -114,15 +138,23 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...)
 CURLcode curl_easy_perform(CURL *curl)
 {
 	(void)curl;
-	if (g_response_index < g_response_count) {
-		long code = g_responses[g_response_index].http_code;
-		const char *body = g_responses[g_response_index].body;
-		g_response_index++;
-		g_last_http_code = code;
+	long code = 0;
+	const char *body = NULL;
 
-		if (g_write_cb && body && body[0] != '\0')
-			g_write_cb((void *)body, 1, strlen(body), g_write_data);
+	if (g_response_index < g_response_count) {
+		code = g_responses[g_response_index].http_code;
+		body = g_responses[g_response_index].body;
+		g_response_index++;
+	} else if (g_default_body) {
+		code = g_default_http_code;
+		body = g_default_body;
+	} else {
+		return CURLE_OK;
 	}
+
+	g_last_http_code = code;
+	if (g_write_cb && body && body[0] != '\0')
+		g_write_cb((void *)body, 1, strlen(body), g_write_data);
 	return CURLE_OK;
 }
 

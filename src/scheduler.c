@@ -66,7 +66,11 @@ bool scheduler_init(scheduler_t *scheduler)
 void scheduler_configure(scheduler_t *scheduler, const char *base_url, const char *client_id, const char *client_secret,
 			 const char *app_key, int start_lead_minutes, int stop_lag_minutes)
 {
-	subsplash_client_init(&scheduler->api, base_url, client_id, client_secret, app_key, scheduler->running);
+	/* The poll thread can use an initialized client, so update it in place. */
+	if (scheduler->api.initialized)
+		subsplash_client_update(&scheduler->api, base_url, client_id, client_secret, app_key);
+	else
+		subsplash_client_init(&scheduler->api, base_url, client_id, client_secret, app_key, scheduler->running);
 	scheduler->start_lead_minutes = start_lead_minutes;
 	scheduler->stop_lag_minutes = stop_lag_minutes;
 }
