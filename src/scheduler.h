@@ -97,10 +97,14 @@ typedef struct {
 	subsplash_client_t api;
 	pthread_t thread;
 	pthread_mutex_t lock;
-	volatile bool running;
+	/*
+	 * Shared with the UI and OBS output threads, so read and write these
+	 * through the sched_atomic_* helpers.
+	 */
+	volatile long running;
 	volatile long action;
-	int start_lead_minutes;
-	int stop_lag_minutes;
+	volatile long start_lead_minutes;
+	volatile long stop_lag_minutes;
 
 	/* Tracked broadcast state. */
 	char acted_broadcast_id[SUBSPLASH_MAX_ID];

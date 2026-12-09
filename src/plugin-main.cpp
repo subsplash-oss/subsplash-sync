@@ -24,6 +24,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QMainWindow>
 #include <QByteArray>
 #include <QString>
+#include "compat-atomics.h"
 #include "credential-store.hpp"
 #include "plugin-support.h"
 #include "scheduler-panel.hpp"
@@ -194,7 +195,7 @@ static void on_action_tick()
 {
 	/* Query OBS only while Sync runs, as the runner ignores the value
 	 * otherwise. */
-	bool streaming_active = g_scheduler.running && obs_frontend_streaming_active();
+	bool streaming_active = sched_atomic_load(&g_scheduler.running) && obs_frontend_streaming_active();
 
 	switch (sched_runner_tick(&g_runner, &g_scheduler, time(NULL), streaming_active)) {
 	case SCHED_RUNNER_START:

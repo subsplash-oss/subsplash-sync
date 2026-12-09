@@ -113,8 +113,8 @@ static void init_test_scheduler(scheduler_t *s)
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->stop_mutex, NULL);
 	pthread_cond_init(&s->stop_cond, NULL);
-	s->start_lead_minutes = SCHED_DEFAULT_START_LEAD_MINUTES;
-	s->stop_lag_minutes = SCHED_DEFAULT_STOP_LAG_MINUTES;
+	sched_atomic_store(&s->start_lead_minutes, SCHED_DEFAULT_START_LEAD_MINUTES);
+	sched_atomic_store(&s->stop_lag_minutes, SCHED_DEFAULT_STOP_LAG_MINUTES);
 	s->cached_start_epoch = 0;
 	s->cached_end_epoch = 0;
 }
@@ -207,7 +207,7 @@ static void test_cached_stop_before_trigger(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.cached_end_epoch = time(NULL) + 600;
 
 	check_cached_stop(&s, time(NULL));
@@ -222,7 +222,7 @@ static void test_cached_stop_at_trigger(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.cached_end_epoch = 1000;
 	snprintf(s.acted_broadcast_id, sizeof(s.acted_broadcast_id), "bc-1");
 
@@ -239,7 +239,7 @@ static void test_cached_stop_already_stopped(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.stop_lag_minutes = 0;
+	sched_atomic_store(&s.stop_lag_minutes, 0);
 	s.cached_end_epoch = 100;
 	s.acted_stopped = true;
 
@@ -735,7 +735,7 @@ static void test_poll_interval_clamp_to_exact(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.start_lead_minutes = 0;
+	sched_atomic_store(&s.start_lead_minutes, 0);
 
 	/* Event 15s away with no lead and the 10s offset => secs_to_event
 	 * = 25. 25/10 = 2 => clamped to 30. But secs_to_event (25) <
@@ -762,7 +762,7 @@ static void test_poll_interval_pending_stop_after_list_drop(void **state)
 	 * idle at 300s and the stop would fire ~5 min late; it must instead
 	 * clamp to the ~90s remaining until end + lag.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = true;
 	s.acted_stopped = false;
 	s.cached_start_epoch = 0;
@@ -787,7 +787,7 @@ static void test_poll_interval_pending_stop_clamps_start_interval(void **state)
 	 * clamp must pull the interval down to ~10s so the loop wakes exactly
 	 * at end + lag.
 	 */
-	s.stop_lag_minutes = 0;
+	sched_atomic_store(&s.stop_lag_minutes, 0);
 	s.acted_started = true;
 	s.acted_stopped = false;
 	s.cached_start_epoch = time(NULL) - 3600;
@@ -810,7 +810,7 @@ static void test_poll_interval_pending_stop_past_due(void **state)
 	 * the broadcast dropped from the list. The interval must not idle at
 	 * 300s; it should poll promptly (<= 30s) to fire the pending stop.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = true;
 	s.acted_stopped = false;
 	s.cached_start_epoch = 0;
@@ -833,7 +833,7 @@ static void test_poll_interval_not_started_ignores_end(void **state)
 	 * influence the interval -- only pending stops matter. With no start
 	 * cached, the interval stays idle.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = false;
 	s.acted_stopped = false;
 	s.cached_start_epoch = 0;
@@ -855,7 +855,7 @@ static void test_poll_interval_already_stopped_ignores_end(void **state)
 	 * Once the stop has already fired, a cached end must not keep the
 	 * loop polling tightly -- it returns to the idle interval.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = true;
 	s.acted_stopped = true;
 	s.cached_start_epoch = 0;
@@ -1430,7 +1430,7 @@ static void test_output_retry_stops_after_end(void **state)
 	s.acted_started = true;
 	s.output_retry_pending = true;
 	s.output_retry_at = time(NULL) - 1;
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.cached_end_epoch = time(NULL) - 180;
 
 	assert_false(output_retry_due(&s, time(NULL)));
@@ -1804,7 +1804,7 @@ static void test_output_stop_classification(void **state)
 static void init_runner_test(scheduler_t *s, sched_runner_t *r)
 {
 	init_test_scheduler(s);
-	s->running = true;
+	sched_atomic_store(&s->running, 1);
 	sched_runner_init(r);
 }
 
@@ -1971,7 +1971,7 @@ static void test_runner_output_stop_ignored_when_not_running(void **state)
 	scheduler_t s;
 	sched_runner_t r;
 	init_runner_test(&s, &r);
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	r.sync_stop_requested = 1;
 
 	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_IGNORE);
@@ -2140,7 +2140,7 @@ static void test_watchdog_restarts_when_stop_is_far(void **state)
 	init_test_scheduler(&s);
 	s.acted_started = true;
 	s.watchdog_deadline = 1000;
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 
 	/* The restart ends at 1031, one second before the stop at 1032. */
 	s.cached_end_epoch = 912;
@@ -2189,14 +2189,14 @@ static void test_runner_sync_off_cancels_restart(void **state)
 	assert_true(sched_runner_on_streaming_stopped(&r, 1002));
 
 	/* Sync is turned off during the restart delay. */
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	assert_int_equal(sched_runner_tick(&r, &s, 1003, false), SCHED_RUNNER_NONE);
 	assert_false(r.restart_pending);
 	assert_false(r.restart_stream_fully_stopped);
 	assert_false(r.sync_stop_requested);
 
 	/* Sync is turned on again after the delay: no start. */
-	s.running = true;
+	sched_atomic_store(&s.running, 1);
 	assert_int_equal(sched_runner_tick(&r, &s, 1002 + SCHED_RESTART_DELAY_SEC + 5, false), SCHED_RUNNER_NONE);
 
 	destroy_test_scheduler(&s);
@@ -3124,9 +3124,9 @@ static void test_runner_start_waits_after_sync_stop_across_sync_toggle(void **st
 	assert_false(sched_runner_on_streaming_stopped(&r, 1003));
 
 	/* Sync is turned off and on again. */
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	assert_int_equal(sched_runner_tick(&r, &s, 1004, false), SCHED_RUNNER_NONE);
-	s.running = true;
+	sched_atomic_store(&s.running, 1);
 
 	/* A START within the delay waits and stays queued. */
 	s.action = SCHED_ACTION_START;
@@ -3150,9 +3150,9 @@ static void test_runner_start_waits_after_sync_stop_request(void **state)
 	/* A STOP with OBS already stopped sends no STREAMING_STOPPED. */
 	s.action = SCHED_ACTION_STOP;
 	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_STOP);
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	assert_int_equal(sched_runner_tick(&r, &s, 1001, false), SCHED_RUNNER_NONE);
-	s.running = true;
+	sched_atomic_store(&s.running, 1);
 
 	s.action = SCHED_ACTION_START;
 	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
@@ -3169,10 +3169,10 @@ static void test_runner_start_waits_after_user_stop(void **state)
 	init_runner_test(&s, &r);
 
 	/* The user stops a stream while Sync is off. */
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_IGNORE);
 	assert_false(sched_runner_on_streaming_stopped(&r, 1000));
-	s.running = true;
+	sched_atomic_store(&s.running, 1);
 
 	s.action = SCHED_ACTION_START;
 	assert_int_equal(sched_runner_tick(&r, &s, 1010, false), SCHED_RUNNER_NONE);
@@ -3215,9 +3215,9 @@ static void test_runner_start_long_after_stop_not_delayed(void **state)
 	s.action = SCHED_ACTION_STOP;
 	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP);
 	assert_false(sched_runner_on_streaming_stopped(&r, 1002));
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	assert_int_equal(sched_runner_tick(&r, &s, 1003, false), SCHED_RUNNER_NONE);
-	s.running = true;
+	sched_atomic_store(&s.running, 1);
 
 	/* A scheduled START an hour later starts on its first tick. */
 	s.action = SCHED_ACTION_START;
