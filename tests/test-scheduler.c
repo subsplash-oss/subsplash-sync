@@ -26,11 +26,14 @@ static int mock_by_id_result;
 static subsplash_broadcast_t mock_by_id_broadcast;
 
 static bool mock_sync_enabled;
+static int mock_init_calls;
+static int mock_update_calls;
 
 bool subsplash_client_init(subsplash_client_t *client, const char *base_url, const char *client_id,
 			   const char *client_secret, const char *app_key, bool sync_enabled)
 {
-	(void)client;
+	client->initialized = true;
+	mock_init_calls++;
 	(void)base_url;
 	(void)client_id;
 	(void)client_secret;
@@ -39,9 +42,21 @@ bool subsplash_client_init(subsplash_client_t *client, const char *base_url, con
 	return true;
 }
 
-void subsplash_client_destroy(subsplash_client_t *client)
+bool subsplash_client_update(subsplash_client_t *client, const char *base_url, const char *client_id,
+			     const char *client_secret, const char *app_key)
 {
 	(void)client;
+	(void)base_url;
+	(void)client_id;
+	(void)client_secret;
+	(void)app_key;
+	mock_update_calls++;
+	return true;
+}
+
+void subsplash_client_destroy(subsplash_client_t *client)
+{
+	client->initialized = false;
 }
 
 void subsplash_client_abort(subsplash_client_t *client)
@@ -88,6 +103,8 @@ static void reset_mocks(void)
 	memset(&mock_broadcast, 0, sizeof(mock_broadcast));
 	mock_by_id_result = SUBSPLASH_FETCH_NO_DATA;
 	memset(&mock_by_id_broadcast, 0, sizeof(mock_by_id_broadcast));
+	mock_init_calls = 0;
+	mock_update_calls = 0;
 }
 
 static void init_test_scheduler(scheduler_t *s)
@@ -636,6 +653,32 @@ static void test_scheduler_marks_sync_enabled_only_while_running(void **state)
 
 	scheduler_stop(&s);
 	assert_false(mock_sync_enabled);
+	destroy_test_scheduler(&s);
+}
+
+static void test_configure_while_running_updates_client_in_place(void **state)
+{
+	(void)state;
+	scheduler_t s;
+
+	reset_mocks();
+	init_test_scheduler(&s);
+	scheduler_configure(&s, "https://example.com", "id", "secret", "APPKEY1", 2, 2);
+	assert_int_equal(mock_init_calls, 1);
+
+	assert_true(scheduler_start(&s));
+	scheduler_configure(&s, "https://example.com", "id2", "secret2", "APPKEY2", 1, 3);
+	assert_int_equal(mock_init_calls, 1);
+	assert_int_equal(mock_update_calls, 1);
+	assert_true(mock_sync_enabled);
+
+	scheduler_stop(&s);
+	assert_false(s.api.initialized);
+
+	/* After a stop no thread uses the client, so Enable sets it up again. */
+	scheduler_configure(&s, "https://example.com", "id2", "secret2", "APPKEY2", 1, 3);
+	assert_int_equal(mock_init_calls, 2);
+	assert_int_equal(mock_update_calls, 1);
 	destroy_test_scheduler(&s);
 }
 
@@ -2891,6 +2934,7 @@ int main(void)
 		cmocka_unit_test(test_poll_interval_not_started_ignores_end),
 		cmocka_unit_test(test_poll_interval_already_stopped_ignores_end),
 		cmocka_unit_test(test_scheduler_marks_sync_enabled_only_while_running),
+		cmocka_unit_test(test_configure_while_running_updates_client_in_place),
 		/* start offset */
 		cmocka_unit_test(test_start_offset_delays_trigger),
 		cmocka_unit_test(test_start_offset_fires_at_trigger),

@@ -251,6 +251,37 @@ static void test_fetch_broadcasts_clears_token_on_401(void **state)
 	subsplash_client_destroy(&client);
 }
 
+/*
+ * A request that took its snapshot before a settings change must not clear
+ * the token cached for the new settings when its 401 arrives. The curl
+ * stubs cannot pause a request between its snapshot and its 401 handling,
+ * so this drives the helper with a snapshot taken at the old generation.
+ */
+static void test_401_keeps_token_cached_after_settings_change(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	init_client(&client);
+
+	struct request_snapshot snap;
+	take_request_snapshot(&client, &snap);
+
+	/*
+	 * A settings update bumps the generation, and a later request caches a
+	 * token for the new settings.
+	 */
+	assert_true(subsplash_client_update(&client, "https://other.example.com", "cid2", "csecret2", "APP2"));
+	snprintf(client.access_token, sizeof(client.access_token), "newer");
+	client.token_expiry = time(NULL) + 3600;
+	time_t expiry = client.token_expiry;
+
+	clear_token_if_current(&client, &snap);
+	assert_string_equal(client.access_token, "newer");
+	assert_int_equal(client.token_expiry, expiry);
+
+	subsplash_client_destroy(&client);
+}
+
 static void test_fetch_broadcasts_keeps_token_on_403(void **state)
 {
 	(void)state;
@@ -401,6 +432,25 @@ static void test_fetch_by_id_returns_auth_error_on_403(void **state)
 	subsplash_client_destroy(&client);
 }
 
+static void test_fetch_by_id_clears_token_on_401(void **state)
+{
+	(void)state;
+	stub_reset();
+	stub_enqueue_response(200, fake_token_json);
+	stub_enqueue_response(401, "{\"code\":\"unauthorized\"}");
+
+	subsplash_client_t client;
+	init_client(&client);
+
+	subsplash_broadcast_t b;
+	int result = subsplash_client_fetch_by_id(&client, "some-id", &b);
+	assert_int_equal(result, SUBSPLASH_FETCH_AUTH_ERROR);
+	assert_int_equal(client.access_token[0], '\0');
+	assert_int_equal(client.token_expiry, 0);
+
+	subsplash_client_destroy(&client);
+}
+
 static void test_fetch_by_id_returns_not_found_on_404(void **state)
 {
 	(void)state;
@@ -525,6 +575,197 @@ static void test_broadcast_get_marks_enabled_only_when_set(void **state)
 }
 
 /* ================================================================== */
+/* subsplash_client_update tests                                      */
+/* ================================================================== */
+
+static void give_client_token(subsplash_client_t *c)
+{
+	snprintf(c->access_token, sizeof(c->access_token), "cached");
+	c->token_expiry = time(NULL) + 3600;
+}
+
+static void test_update_keeps_token_when_settings_unchanged(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	init_client(&client);
+	give_client_token(&client);
+	time_t expiry = client.token_expiry;
+
+	assert_true(subsplash_client_update(&client, "https://test.example.com", "cid", "csecret", "MYAPP"));
+	assert_string_equal(client.access_token, "cached");
+	assert_int_equal(client.token_expiry, expiry);
+
+	subsplash_client_destroy(&client);
+}
+
+static void test_update_clears_token_when_setting_changes(void **state)
+{
+	(void)state;
+	const char *settings[][4] = {
+		{"https://other.example.com", "cid", "csecret", "MYAPP"},
+		{"https://test.example.com", "cid2", "csecret", "MYAPP"},
+		{"https://test.example.com", "cid", "csecret2", "MYAPP"},
+		{"https://test.example.com", "cid", "csecret", "APP2"},
+	};
+
+	for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+		subsplash_client_t client;
+		init_client(&client);
+		give_client_token(&client);
+
+		assert_true(subsplash_client_update(&client, settings[i][0], settings[i][1], settings[i][2],
+						    settings[i][3]));
+		assert_int_equal(client.access_token[0], '\0');
+		assert_int_equal(client.token_expiry, 0);
+		assert_string_equal(client.base_url, settings[i][0]);
+		assert_string_equal(client.client_id, settings[i][1]);
+		assert_string_equal(client.client_secret, settings[i][2]);
+		assert_string_equal(client.app_key, settings[i][3]);
+
+		subsplash_client_destroy(&client);
+	}
+}
+
+static void test_update_keeps_sync_flag_and_abort_request(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	init_client(&client);
+	subsplash_client_set_sync_enabled(&client, true);
+	subsplash_client_abort(&client);
+
+	assert_true(subsplash_client_update(&client, "https://other.example.com", "cid2", "csecret2", "APP2"));
+	assert_true(client.sync_enabled);
+	assert_int_equal(client.abort_requested, 1);
+
+	subsplash_client_destroy(&client);
+}
+
+static void test_update_requires_initialized_client(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	memset(&client, 0, sizeof(client));
+
+	assert_false(subsplash_client_update(&client, "https://test.example.com", "cid", "csecret", "MYAPP"));
+	assert_false(client.initialized);
+}
+
+static void test_update_applies_on_next_request(void **state)
+{
+	(void)state;
+	subsplash_client_t client;
+	subsplash_broadcast_t b;
+	init_client(&client);
+	give_client_token(&client);
+
+	assert_true(subsplash_client_update(&client, "https://other.example.com", "cid2", "csecret2", "APP2"));
+
+	/* The token was discarded, so the request signs in again first. */
+	stub_reset();
+	stub_enqueue_response(200, fake_token_json);
+	stub_enqueue_response(200, "{\"_embedded\":{\"broadcasts\":["
+				   "{\"id\":\"b1\",\"start_at\":\"2026-06-08T10:00:00Z\","
+				   "\"end_at\":\"2026-06-08T11:00:00Z\",\"status\":\"scheduled\","
+				   "\"simulated_live\":false}"
+				   "]}}");
+	assert_int_equal(subsplash_client_fetch_broadcasts(&client, &b), SUBSPLASH_FETCH_OK);
+	assert_string_equal(stub_last_url(), "https://other.example.com/live/v1/broadcasts?"
+					     "filter%5Bapp_key%5D=APP2&filter%5Bupcoming%5D=true&page%5Bsize%5D=5");
+	assert_true(stub_header_contains("Authorization: Bearer tok"));
+	assert_string_equal(client.access_token, "tok");
+
+	subsplash_client_destroy(&client);
+}
+
+/*
+ * One thread runs requests in a loop while another switches the settings
+ * between two sets. Each request must use one whole set of settings.
+ */
+#define RACE_REQUESTS 2000
+#define RACE_URL_SUFFIX "&filter%5Bupcoming%5D=true&page%5Bsize%5D=5"
+#define RACE_URL_A "https://a.example.com/live/v1/broadcasts?filter%5Bapp_key%5D=AAAAAA" RACE_URL_SUFFIX
+#define RACE_URL_B "https://b.example.com/live/v1/broadcasts?filter%5Bapp_key%5D=BBBBBB" RACE_URL_SUFFIX
+
+/* One body serves both the token POST and the broadcasts GET. */
+static const char *race_response = "{\"access_token\":\"tok\",\"expires_in\":3600,"
+				   "\"_embedded\":{\"broadcasts\":["
+				   "{\"id\":\"b1\",\"start_at\":\"2026-06-08T10:00:00Z\","
+				   "\"end_at\":\"2026-06-08T11:00:00Z\",\"status\":\"scheduled\","
+				   "\"simulated_live\":false}]}}";
+
+struct race_state {
+	subsplash_client_t client;
+	volatile long requests_done;
+	int failures;
+	int torn_urls;
+	int unmarked;
+	int updates;
+};
+
+static void *race_request_thread(void *arg)
+{
+	struct race_state *race = arg;
+	subsplash_broadcast_t b;
+
+	for (int i = 0; i < RACE_REQUESTS; i++) {
+		if (subsplash_client_fetch_broadcasts(&race->client, &b) != SUBSPLASH_FETCH_OK)
+			race->failures++;
+		const char *url = stub_last_url();
+		if (strcmp(url, RACE_URL_A) != 0 && strcmp(url, RACE_URL_B) != 0)
+			race->torn_urls++;
+		if (!stub_header_contains("X-Subsplash-Sync-Enabled: true"))
+			race->unmarked++;
+	}
+
+	sched_atomic_store(&race->requests_done, 1);
+	return NULL;
+}
+
+static void *race_update_thread(void *arg)
+{
+	struct race_state *race = arg;
+
+	while (!sched_atomic_load(&race->requests_done)) {
+		if (race->updates % 2 == 0)
+			subsplash_client_update(&race->client, "https://a.example.com", "id-a", "secret-a", "AAAAAA");
+		else
+			subsplash_client_update(&race->client, "https://b.example.com", "id-b", "secret-b", "BBBBBB");
+		race->updates++;
+	}
+	return NULL;
+}
+
+static void test_update_while_requests_run(void **state)
+{
+	(void)state;
+	static struct race_state race;
+	pthread_t requester;
+	pthread_t updater;
+
+	memset(&race, 0, sizeof(race));
+	subsplash_client_init(&race.client, "https://a.example.com", "id-a", "secret-a", "AAAAAA", true);
+	stub_reset();
+	stub_set_default_response(200, race_response);
+
+	assert_int_equal(pthread_create(&updater, NULL, race_update_thread, &race), 0);
+	assert_int_equal(pthread_create(&requester, NULL, race_request_thread, &race), 0);
+	pthread_join(requester, NULL);
+	pthread_join(updater, NULL);
+
+	assert_int_equal(race.failures, 0);
+	assert_int_equal(race.torn_urls, 0);
+	assert_int_equal(race.unmarked, 0);
+	assert_true(race.updates > 0);
+	assert_true(race.client.sync_enabled);
+	assert_int_equal(race.client.abort_requested, 0);
+
+	subsplash_client_destroy(&race.client);
+	stub_reset();
+}
+
+/* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
 
@@ -548,6 +789,7 @@ int main(void)
 		/* HTTP status / auth errors */
 		cmocka_unit_test(test_fetch_broadcasts_returns_auth_error_on_401),
 		cmocka_unit_test(test_fetch_broadcasts_clears_token_on_401),
+		cmocka_unit_test(test_401_keeps_token_cached_after_settings_change),
 		cmocka_unit_test(test_fetch_broadcasts_keeps_token_on_403),
 		cmocka_unit_test(test_fetch_broadcasts_returns_auth_error_on_403),
 		cmocka_unit_test(test_fetch_broadcasts_returns_api_error_on_500),
@@ -555,10 +797,18 @@ int main(void)
 		cmocka_unit_test(test_fetch_broadcasts_skips_terminal_first_result),
 		cmocka_unit_test(test_fetch_broadcasts_all_terminal_returns_no_data),
 		cmocka_unit_test(test_fetch_by_id_returns_auth_error_on_403),
+		cmocka_unit_test(test_fetch_by_id_clears_token_on_401),
 		cmocka_unit_test(test_fetch_by_id_returns_not_found_on_404),
 		cmocka_unit_test(test_test_connection_surfaces_auth_error),
 		cmocka_unit_test(test_requests_name_sync_and_mark_enabled_only_when_set),
 		cmocka_unit_test(test_broadcast_get_marks_enabled_only_when_set),
+		/* settings update */
+		cmocka_unit_test(test_update_keeps_token_when_settings_unchanged),
+		cmocka_unit_test(test_update_clears_token_when_setting_changes),
+		cmocka_unit_test(test_update_keeps_sync_flag_and_abort_request),
+		cmocka_unit_test(test_update_requires_initialized_client),
+		cmocka_unit_test(test_update_applies_on_next_request),
+		cmocka_unit_test(test_update_while_requests_run),
 		/* auth POST body construction */
 		cmocka_unit_test(test_build_token_post_fields_plain),
 		cmocka_unit_test(test_build_token_post_fields_encodes_special_chars),

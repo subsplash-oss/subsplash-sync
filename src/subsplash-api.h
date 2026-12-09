@@ -20,7 +20,10 @@ typedef struct {
 	char app_key[8];
 	char access_token[SUBSPLASH_MAX_TOKEN];
 	time_t token_expiry;
+	/* Guards the strings above, token_expiry, sync_enabled, and settings_gen. */
 	pthread_mutex_t token_lock;
+	/* Bumped when the settings change, so a token for older settings is not cached. */
+	unsigned long settings_gen;
 	bool initialized;
 	/* True only while the scheduler is running. Test Connection leaves this false. */
 	bool sync_enabled;
@@ -47,8 +50,21 @@ typedef struct {
 #define SUBSPLASH_FETCH_AUTH_ERROR 3
 #define SUBSPLASH_FETCH_NOT_FOUND  4
 
+/*
+ * Set up a client and its lock. Call it only when no other thread uses the
+ * client. Use subsplash_client_update() for a client that is in use.
+ */
 bool subsplash_client_init(subsplash_client_t *client, const char *base_url, const char *client_id,
 			   const char *client_secret, const char *app_key, bool sync_enabled);
+
+/*
+ * Replace the settings of an initialized client under its lock. Safe while
+ * another thread runs requests. A changed setting discards the cached token,
+ * so the next request authenticates again. sync_enabled and an abort request
+ * keep their values.
+ */
+bool subsplash_client_update(subsplash_client_t *client, const char *base_url, const char *client_id,
+			     const char *client_secret, const char *app_key);
 
 void subsplash_client_destroy(subsplash_client_t *client);
 
