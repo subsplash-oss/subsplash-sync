@@ -694,6 +694,21 @@ static void withdraw_simulated_start(scheduler_t *scheduler, const subsplash_bro
 }
 
 /*
+ * The watchdog window starts at `base`, or at the earliest start the action
+ * runner allows after the last stop when that is later.
+ */
+static time_t watchdog_arm_from(scheduler_t *scheduler, time_t base)
+{
+	pthread_mutex_lock(&scheduler->lock);
+	time_t last_stop = scheduler->last_stop_epoch;
+	pthread_mutex_unlock(&scheduler->lock);
+
+	if (last_stop > 0 && last_stop + SCHED_RESTART_DELAY_SEC > base)
+		return last_stop + SCHED_RESTART_DELAY_SEC;
+	return base;
+}
+
+/*
  * Fail open during an API outage: start the new broadcast of a transition
  * from fresh cached data when that broadcast should stream now.
  */
@@ -719,7 +734,8 @@ static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
 		scheduler->acted_broadcast_id);
 	if (!scheduler->cached_live) {
 		time_t arm_from = now > scheduler->cached_start_epoch ? now : scheduler->cached_start_epoch;
-		scheduler->watchdog_deadline = arm_from + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+		scheduler->watchdog_deadline =
+			watchdog_arm_from(scheduler, arm_from + SCHED_RESTART_DELAY_SEC) + SCHED_WATCHDOG_SEC;
 		scheduler->watchdog_restarts = 0;
 	}
 	scheduler->transition_restart = false;
@@ -1019,7 +1035,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 				time_t arm_from = now > broadcast.start_epoch ? now : broadcast.start_epoch;
 				if (scheduler->transition_restart)
 					arm_from += SCHED_RESTART_DELAY_SEC;
-				scheduler->watchdog_deadline = arm_from + SCHED_WATCHDOG_SEC;
+				scheduler->watchdog_deadline =
+					watchdog_arm_from(scheduler, arm_from) + SCHED_WATCHDOG_SEC;
 				scheduler->watchdog_restarts = 0;
 			}
 			scheduler->transition_restart = false;
@@ -1094,10 +1111,18 @@ void sched_runner_init(sched_runner_t *runner)
 	memset(runner, 0, sizeof(*runner));
 }
 
-static void runner_request_sync_stop(sched_runner_t *runner, time_t now)
+static void runner_note_stop(sched_runner_t *runner, scheduler_t *scheduler, time_t now)
+{
+	runner->last_stop_time = now;
+	pthread_mutex_lock(&scheduler->lock);
+	scheduler->last_stop_epoch = now;
+	pthread_mutex_unlock(&scheduler->lock);
+}
+
+static void runner_request_sync_stop(sched_runner_t *runner, scheduler_t *scheduler, time_t now)
 {
 	runner->sync_stop_time = now;
-	runner->last_stop_time = now;
+	runner_note_stop(runner, scheduler, now);
 	sched_atomic_store(&runner->sync_stop_requested, 1);
 }
 
@@ -1156,7 +1181,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		if (action == SCHED_ACTION_STOP) {
 			if (!streaming_active)
 				return SCHED_RUNNER_NONE;
-			runner_request_sync_stop(runner, now);
+			runner_request_sync_stop(runner, scheduler, now);
 			return SCHED_RUNNER_STOP;
 		}
 
@@ -1189,7 +1214,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		return SCHED_RUNNER_START;
 
 	if (action == SCHED_ACTION_STOP) {
-		runner_request_sync_stop(runner, now);
+		runner_request_sync_stop(runner, scheduler, now);
 		return SCHED_RUNNER_STOP;
 	}
 
@@ -1199,7 +1224,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		sched_atomic_store(&runner->restart_pending, 1);
 		if (streaming_active) {
 			runner->restart_stream_fully_stopped = false;
-			runner_request_sync_stop(runner, now);
+			runner_request_sync_stop(runner, scheduler, now);
 			return SCHED_RUNNER_STOP_FOR_RESTART;
 		}
 		/* The output already stopped (for example after a failed start),
@@ -1216,9 +1241,9 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
  * the stop for the start delay. Returns true when the event starts the
  * restart delay.
  */
-bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now)
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, scheduler_t *scheduler, time_t now)
 {
-	runner->last_stop_time = now;
+	runner_note_stop(runner, scheduler, now);
 
 	if (!sched_atomic_load(&runner->restart_pending))
 		return false;

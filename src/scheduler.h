@@ -167,6 +167,13 @@ typedef struct {
 	time_t cached_end_epoch;
 
 	/*
+	 * The action runner's last stop time, so the poll arms the watchdog
+	 * from the earliest start the runner allows. Turning Sync off keeps
+	 * it. Guarded by lock.
+	 */
+	time_t last_stop_epoch;
+
+	/*
 	 * Time and status of the last fetch that returned a broadcast. Used
 	 * to start a transition when the API is unavailable. Poll-thread owned.
 	 */
@@ -238,7 +245,8 @@ typedef struct {
 
 	/*
 	 * Time of the last OBS_FRONTEND_EVENT_STREAMING_STOPPED, or of the last
-	 * Sync stop request when that is later. Turning Sync off keeps it.
+	 * Sync stop request when that is later. Turning Sync off keeps it. The
+	 * runner copies it to scheduler_t.last_stop_epoch.
 	 */
 	time_t last_stop_time;
 } sched_runner_t;
@@ -263,7 +271,7 @@ time_t scheduler_get_next_poll_epoch(scheduler_t *scheduler);
 
 void sched_runner_init(sched_runner_t *runner);
 sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active);
-bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now);
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, scheduler_t *scheduler, time_t now);
 sched_output_stop_t sched_runner_on_output_stop(sched_runner_t *runner, scheduler_t *scheduler, bool output_success);
 
 #ifdef __cplusplus
