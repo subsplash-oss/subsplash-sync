@@ -128,6 +128,21 @@ static bool take_request_snapshot(subsplash_client_t *client, struct request_sna
 	return token_valid;
 }
 
+/*
+ * Clear the cached token only when the settings that produced the request
+ * are still current. A 401 from a request that started before a settings
+ * change must not discard a token cached for the new settings.
+ */
+static void clear_token_if_current(subsplash_client_t *client, const struct request_snapshot *snap)
+{
+	pthread_mutex_lock(&client->token_lock);
+	if (client->settings_gen == snap->settings_gen) {
+		client->access_token[0] = '\0';
+		client->token_expiry = 0;
+	}
+	pthread_mutex_unlock(&client->token_lock);
+}
+
 /* ------------------------------------------------------------------ */
 /* ISO-8601 helper: "2026-03-29T10:00:00Z" -> time_t (UTC)           */
 /* ------------------------------------------------------------------ */
@@ -525,10 +540,7 @@ int subsplash_client_fetch_broadcasts(subsplash_client_t *client, subsplash_broa
 
 	if (http_code == 401) {
 		obs_log(LOG_WARNING, "subsplash: broadcasts request returned HTTP 401 (token rejected)");
-		pthread_mutex_lock(&client->token_lock);
-		client->access_token[0] = '\0';
-		client->token_expiry = 0;
-		pthread_mutex_unlock(&client->token_lock);
+		clear_token_if_current(client, &snap);
 		free(response.data);
 		return SUBSPLASH_FETCH_AUTH_ERROR;
 	}
@@ -642,10 +654,7 @@ int subsplash_client_fetch_by_id(subsplash_client_t *client, const char *id, sub
 
 	if (http_code == 401) {
 		obs_log(LOG_WARNING, "subsplash: broadcast %s returned HTTP 401 (token rejected)", id);
-		pthread_mutex_lock(&client->token_lock);
-		client->access_token[0] = '\0';
-		client->token_expiry = 0;
-		pthread_mutex_unlock(&client->token_lock);
+		clear_token_if_current(client, &snap);
 		free(response.data);
 		return SUBSPLASH_FETCH_AUTH_ERROR;
 	}
