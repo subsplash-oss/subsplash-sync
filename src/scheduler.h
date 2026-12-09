@@ -97,10 +97,14 @@ typedef struct {
 	subsplash_client_t api;
 	pthread_t thread;
 	pthread_mutex_t lock;
-	volatile bool running;
+	/*
+	 * Shared with the UI and OBS output threads, so read and write these
+	 * through the sched_atomic_* helpers.
+	 */
+	volatile long running;
 	volatile long action;
-	int start_lead_minutes;
-	int stop_lag_minutes;
+	volatile long start_lead_minutes;
+	volatile long stop_lag_minutes;
 
 	/* Tracked broadcast state. */
 	char acted_broadcast_id[SUBSPLASH_MAX_ID];
@@ -129,6 +133,12 @@ typedef struct {
 	time_t output_retry_at;
 	int output_retry_count;
 
+	/*
+	 * Set when this poll held a START behind a queued STOP, RESTART, or
+	 * TRANSITION, so the next poll comes soon. Poll-thread owned.
+	 */
+	bool start_held;
+
 	/* Manual stop guard and live state, owned by the poll thread. */
 	bool user_stopped;
 	bool broadcast_live;
@@ -155,6 +165,13 @@ typedef struct {
 	 */
 	time_t cached_start_epoch;
 	time_t cached_end_epoch;
+
+	/*
+	 * The action runner's last stop time, so the poll arms the watchdog
+	 * from the earliest start the runner allows. Turning Sync off keeps
+	 * it. Guarded by lock.
+	 */
+	time_t last_stop_epoch;
 
 	/*
 	 * Time and status of the last fetch that returned a broadcast. Used
@@ -205,6 +222,9 @@ typedef struct {
  * before the RTMP connect thread exits, and a start during that teardown
  * crashes inside obs-outputs.
  *
+ * Every start also waits SCHED_RESTART_DELAY_SEC after the last stop, from
+ * any cause, so turning Sync off and on cannot start OBS during a teardown.
+ *
  * The OBS output thread reads restart_pending and reads and writes
  * sync_stop_requested, so both use the sched_atomic_* helpers. The other
  * fields belong to the UI thread.
@@ -222,6 +242,13 @@ typedef struct {
 	 */
 	volatile long sync_stop_requested;
 	time_t sync_stop_time;
+
+	/*
+	 * Time of the last OBS_FRONTEND_EVENT_STREAMING_STOPPED, or of the last
+	 * Sync stop request when that is later. Turning Sync off keeps it. The
+	 * runner copies it to scheduler_t.last_stop_epoch.
+	 */
+	time_t last_stop_time;
 } sched_runner_t;
 
 bool scheduler_init(scheduler_t *scheduler);
@@ -244,7 +271,7 @@ time_t scheduler_get_next_poll_epoch(scheduler_t *scheduler);
 
 void sched_runner_init(sched_runner_t *runner);
 sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active);
-bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now);
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, scheduler_t *scheduler, time_t now);
 sched_output_stop_t sched_runner_on_output_stop(sched_runner_t *runner, scheduler_t *scheduler, bool output_success);
 
 #ifdef __cplusplus

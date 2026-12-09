@@ -113,8 +113,8 @@ static void init_test_scheduler(scheduler_t *s)
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->stop_mutex, NULL);
 	pthread_cond_init(&s->stop_cond, NULL);
-	s->start_lead_minutes = SCHED_DEFAULT_START_LEAD_MINUTES;
-	s->stop_lag_minutes = SCHED_DEFAULT_STOP_LAG_MINUTES;
+	sched_atomic_store(&s->start_lead_minutes, SCHED_DEFAULT_START_LEAD_MINUTES);
+	sched_atomic_store(&s->stop_lag_minutes, SCHED_DEFAULT_STOP_LAG_MINUTES);
 	s->cached_start_epoch = 0;
 	s->cached_end_epoch = 0;
 }
@@ -207,7 +207,7 @@ static void test_cached_stop_before_trigger(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.cached_end_epoch = time(NULL) + 600;
 
 	check_cached_stop(&s, time(NULL));
@@ -222,7 +222,7 @@ static void test_cached_stop_at_trigger(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.cached_end_epoch = 1000;
 	snprintf(s.acted_broadcast_id, sizeof(s.acted_broadcast_id), "bc-1");
 
@@ -239,7 +239,7 @@ static void test_cached_stop_already_stopped(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.stop_lag_minutes = 0;
+	sched_atomic_store(&s.stop_lag_minutes, 0);
 	s.cached_end_epoch = 100;
 	s.acted_stopped = true;
 
@@ -735,7 +735,7 @@ static void test_poll_interval_clamp_to_exact(void **state)
 	(void)state;
 	scheduler_t s;
 	init_test_scheduler(&s);
-	s.start_lead_minutes = 0;
+	sched_atomic_store(&s.start_lead_minutes, 0);
 
 	/* Event 15s away with no lead and the 10s offset => secs_to_event
 	 * = 25. 25/10 = 2 => clamped to 30. But secs_to_event (25) <
@@ -762,7 +762,7 @@ static void test_poll_interval_pending_stop_after_list_drop(void **state)
 	 * idle at 300s and the stop would fire ~5 min late; it must instead
 	 * clamp to the ~90s remaining until end + lag.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = true;
 	s.acted_stopped = false;
 	s.cached_start_epoch = 0;
@@ -787,7 +787,7 @@ static void test_poll_interval_pending_stop_clamps_start_interval(void **state)
 	 * clamp must pull the interval down to ~10s so the loop wakes exactly
 	 * at end + lag.
 	 */
-	s.stop_lag_minutes = 0;
+	sched_atomic_store(&s.stop_lag_minutes, 0);
 	s.acted_started = true;
 	s.acted_stopped = false;
 	s.cached_start_epoch = time(NULL) - 3600;
@@ -810,7 +810,7 @@ static void test_poll_interval_pending_stop_past_due(void **state)
 	 * the broadcast dropped from the list. The interval must not idle at
 	 * 300s; it should poll promptly (<= 30s) to fire the pending stop.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = true;
 	s.acted_stopped = false;
 	s.cached_start_epoch = 0;
@@ -833,7 +833,7 @@ static void test_poll_interval_not_started_ignores_end(void **state)
 	 * influence the interval -- only pending stops matter. With no start
 	 * cached, the interval stays idle.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = false;
 	s.acted_stopped = false;
 	s.cached_start_epoch = 0;
@@ -855,7 +855,7 @@ static void test_poll_interval_already_stopped_ignores_end(void **state)
 	 * Once the stop has already fired, a cached end must not keep the
 	 * loop polling tightly -- it returns to the idle interval.
 	 */
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.acted_started = true;
 	s.acted_stopped = true;
 	s.cached_start_epoch = 0;
@@ -1430,7 +1430,7 @@ static void test_output_retry_stops_after_end(void **state)
 	s.acted_started = true;
 	s.output_retry_pending = true;
 	s.output_retry_at = time(NULL) - 1;
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 	s.cached_end_epoch = time(NULL) - 180;
 
 	assert_false(output_retry_due(&s, time(NULL)));
@@ -1804,7 +1804,7 @@ static void test_output_stop_classification(void **state)
 static void init_runner_test(scheduler_t *s, sched_runner_t *r)
 {
 	init_test_scheduler(s);
-	s->running = true;
+	sched_atomic_store(&s->running, 1);
 	sched_runner_init(r);
 }
 
@@ -1844,7 +1844,7 @@ static void test_runner_restart_waits_for_stopped_event(void **state)
 	assert_int_equal(sched_runner_tick(&r, &s, 1100, false), SCHED_RUNNER_NONE);
 
 	/* The delay counts from STREAMING_STOPPED. */
-	assert_true(sched_runner_on_streaming_stopped(&r, 1100));
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, 1100));
 	assert_int_equal(sched_runner_tick(&r, &s, 1100 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
 	assert_int_equal(sched_runner_tick(&r, &s, 1100 + SCHED_RESTART_DELAY_SEC, false),
 			 SCHED_RUNNER_START_AFTER_RESTART);
@@ -1877,11 +1877,18 @@ static void test_runner_restart_when_already_stopped(void **state)
 static void test_streaming_stopped_without_restart_is_ignored(void **state)
 {
 	(void)state;
+	scheduler_t s;
 	sched_runner_t r;
-	sched_runner_init(&r);
+	init_runner_test(&s, &r);
 
-	assert_false(sched_runner_on_streaming_stopped(&r, 1000));
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, 1000));
 	assert_false(r.restart_stream_fully_stopped);
+
+	/* The stop is still recorded for the start delay. */
+	assert_int_equal(r.last_stop_time, 1000);
+	assert_int_equal(s.last_stop_epoch, 1000);
+
+	destroy_test_scheduler(&s);
 }
 
 static void test_runner_stop_marks_sync_stop(void **state)
@@ -1918,7 +1925,7 @@ static void test_runner_user_stop_cancels_restart(void **state)
 	s.action = SCHED_ACTION_RESTART;
 	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP_FOR_RESTART);
 	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
-	assert_true(sched_runner_on_streaming_stopped(&r, 1002));
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, 1002));
 
 	/* The user starts the stream by hand, then stops it. */
 	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_USER);
@@ -1971,7 +1978,7 @@ static void test_runner_output_stop_ignored_when_not_running(void **state)
 	scheduler_t s;
 	sched_runner_t r;
 	init_runner_test(&s, &r);
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	r.sync_stop_requested = 1;
 
 	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_IGNORE);
@@ -2026,7 +2033,7 @@ static void start_then_restart(scheduler_t *s, sched_runner_t *r, const char *id
 	scheduler_poll_once(s);
 	assert_int_equal(sched_runner_tick(r, s, stopped_at, true), SCHED_RUNNER_STOP_FOR_RESTART);
 	assert_int_equal(sched_runner_on_output_stop(r, s, true), SCHED_OUTPUT_STOP_SYNC);
-	assert_true(sched_runner_on_streaming_stopped(r, stopped_at));
+	assert_true(sched_runner_on_streaming_stopped(r, s, stopped_at));
 }
 
 static void test_runner_deleted_during_restart_no_start(void **state)
@@ -2140,7 +2147,7 @@ static void test_watchdog_restarts_when_stop_is_far(void **state)
 	init_test_scheduler(&s);
 	s.acted_started = true;
 	s.watchdog_deadline = 1000;
-	s.stop_lag_minutes = 2;
+	sched_atomic_store(&s.stop_lag_minutes, 2);
 
 	/* The restart ends at 1031, one second before the stop at 1032. */
 	s.cached_end_epoch = 912;
@@ -2186,17 +2193,17 @@ static void test_runner_sync_off_cancels_restart(void **state)
 
 	s.action = SCHED_ACTION_RESTART;
 	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP_FOR_RESTART);
-	assert_true(sched_runner_on_streaming_stopped(&r, 1002));
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, 1002));
 
 	/* Sync is turned off during the restart delay. */
-	s.running = false;
+	sched_atomic_store(&s.running, 0);
 	assert_int_equal(sched_runner_tick(&r, &s, 1003, false), SCHED_RUNNER_NONE);
 	assert_false(r.restart_pending);
 	assert_false(r.restart_stream_fully_stopped);
 	assert_false(r.sync_stop_requested);
 
 	/* Sync is turned on again after the delay: no start. */
-	s.running = true;
+	sched_atomic_store(&s.running, 1);
 	assert_int_equal(sched_runner_tick(&r, &s, 1002 + SCHED_RESTART_DELAY_SEC + 5, false), SCHED_RUNNER_NONE);
 
 	destroy_test_scheduler(&s);
@@ -2366,7 +2373,7 @@ static void start_then_transition(scheduler_t *s, sched_runner_t *r, const char 
 
 	assert_int_equal(sched_runner_tick(r, s, stopped_at - 1, true), SCHED_RUNNER_STOP_FOR_RESTART);
 	assert_int_equal(sched_runner_on_output_stop(r, s, true), SCHED_OUTPUT_STOP_SYNC);
-	assert_true(sched_runner_on_streaming_stopped(r, stopped_at));
+	assert_true(sched_runner_on_streaming_stopped(r, s, stopped_at));
 }
 
 static void test_runner_transition_restarts_and_streams(void **state)
@@ -2890,6 +2897,448 @@ static void test_user_stop_cancels_queued_transition(void **state)
 }
 
 /* ================================================================== */
+/* START hold tests                                                   */
+/* ================================================================== */
+
+/* Stream `old_id`, then queue a TRANSITION to `new_id`, which starts now. */
+static void queue_transition(scheduler_t *s, sched_runner_t *r, const char *old_id, const char *new_id)
+{
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, old_id, "live", now - 3600, now + 60, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(s);
+	assert_int_equal(sched_runner_tick(r, s, 900, false), SCHED_RUNNER_START);
+
+	make_broadcast(&mock_broadcast, new_id, "scheduled", now - 10, now + 3600, false);
+	scheduler_poll_once(s);
+	assert_int_equal(s->action, SCHED_ACTION_TRANSITION);
+}
+
+static void test_start_held_behind_queued_transition(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	queue_transition(&s, &r, "bc-h1", "bc-h2");
+
+	/* A poll before the runner takes the TRANSITION holds the START. */
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_TRANSITION);
+	assert_false(s.acted_started);
+	assert_true(s.transition_restart);
+	assert_int_equal(s.watchdog_deadline, 0);
+	assert_true(s.start_held);
+	assert_int_equal(compute_poll_interval(&s), 1);
+
+	/* The runner stops OBS for the TRANSITION. */
+	assert_int_equal(sched_runner_tick(&r, &s, 999, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, 1000));
+
+	/* The next poll signals START, and it starts at the end of the delay. */
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_true(s.acted_started);
+	assert_false(s.transition_restart);
+	assert_false(s.start_held);
+	assert_true(s.watchdog_deadline > 0);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_start_held_behind_queued_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	/* A broadcast in its start window while a RESTART is queued. */
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-h3", "scheduled", now - 10, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	snprintf(s.acted_broadcast_id, sizeof(s.acted_broadcast_id), "bc-h3");
+	sched_atomic_store(&s.action, SCHED_ACTION_RESTART);
+
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_RESTART);
+	assert_false(s.acted_started);
+	assert_int_equal(s.watchdog_deadline, 0);
+	assert_int_equal(compute_poll_interval(&s), 1);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 999, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, 1000));
+
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_true(s.acted_started);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_output_retry_held_behind_queued_restart(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-h4", "scheduled", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(sched_runner_tick(&r, &s, 900, false), SCHED_RUNNER_START);
+
+	/* The watchdog queues a RESTART, then the output fails before the runner takes it. */
+	s.watchdog_deadline = time(NULL) - 1;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, false), SCHED_OUTPUT_STOP_FAILURE);
+	scheduler_poll_once(&s);
+	assert_true(s.output_retry_pending);
+
+	/* The retry comes due while the RESTART is still queued: it is held. */
+	s.output_retry_at = time(NULL) - 1;
+	time_t deadline = s.watchdog_deadline;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_RESTART);
+	assert_true(s.output_retry_pending);
+	assert_true(s.start_held);
+	assert_int_equal(s.watchdog_deadline, deadline);
+	assert_int_equal(s.watchdog_restarts, 1);
+	assert_int_equal(compute_poll_interval(&s), 1);
+
+	/* The runner takes the RESTART with OBS already stopped. */
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_RESTART_WAIT);
+
+	/* The next poll signals the retry START. */
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.output_retry_pending);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_cache_start_held_behind_queued_transition(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	queue_transition(&s, &r, "bc-h5", "bc-h6");
+
+	/* The API fails before the runner takes the TRANSITION. */
+	mock_fetch_result = SUBSPLASH_FETCH_API_ERROR;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_TRANSITION);
+	assert_false(s.acted_started);
+	assert_true(s.transition_restart);
+	assert_int_equal(s.watchdog_deadline, 0);
+	assert_int_equal(compute_poll_interval(&s), 1);
+
+	assert_int_equal(sched_runner_tick(&r, &s, 999, true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, 1000));
+
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_true(s.acted_started);
+	assert_false(s.transition_restart);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_start_held_behind_queued_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-h7", "scheduled", now - 10, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	snprintf(s.acted_broadcast_id, sizeof(s.acted_broadcast_id), "bc-h7");
+	sched_atomic_store(&s.action, SCHED_ACTION_STOP);
+
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_STOP);
+	assert_false(s.acted_started);
+
+	/* Once the runner takes the STOP, the next poll signals START. */
+	assert_int_equal(scheduler_consume_action(&s), SCHED_ACTION_STOP);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_true(s.acted_started);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_poll_interval_ignores_cleared_hold(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	/* A poll that signals START clears the hold, so the interval is normal. */
+	time_t now = time(NULL);
+	s.start_held = true;
+	make_broadcast(&mock_broadcast, "bc-h8", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_false(s.start_held);
+	assert_true(compute_poll_interval(&s) > 1);
+
+	destroy_test_scheduler(&s);
+}
+
+/* ================================================================== */
+/* Stop delay tests                                                   */
+/* ================================================================== */
+
+static void test_runner_start_waits_after_sync_stop_across_sync_toggle(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* Sync stops the stream, and OBS reports the stop at 1003. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, 1003));
+
+	/* Sync is turned off and on again. */
+	sched_atomic_store(&s.running, 0);
+	assert_int_equal(sched_runner_tick(&r, &s, 1004, false), SCHED_RUNNER_NONE);
+	sched_atomic_store(&s.running, 1);
+
+	/* A START within the delay waits and stays queued. */
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1005, false), SCHED_RUNNER_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(sched_runner_tick(&r, &s, 1003 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(sched_runner_tick(&r, &s, 1003 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_START);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_start_waits_after_sync_stop_request(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* A STOP with OBS already stopped sends no STREAMING_STOPPED. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_STOP);
+	sched_atomic_store(&s.running, 0);
+	assert_int_equal(sched_runner_tick(&r, &s, 1001, false), SCHED_RUNNER_NONE);
+	sched_atomic_store(&s.running, 1);
+
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_start_waits_after_user_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* The user stops a stream while Sync is off. */
+	sched_atomic_store(&s.running, 0);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_IGNORE);
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, 1000));
+	sched_atomic_store(&s.running, 1);
+
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1010, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_stop_delay_takes_other_actions(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, 1000));
+
+	/* A STOP in the delay is not held. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1005, true), SCHED_RUNNER_STOP);
+
+	/* A TRANSITION in the delay waits its own restart delay. */
+	s.action = SCHED_ACTION_TRANSITION;
+	assert_int_equal(sched_runner_tick(&r, &s, 1010, false), SCHED_RUNNER_RESTART_WAIT);
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1010 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1010 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_start_long_after_stop_not_delayed(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP);
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, 1002));
+	sched_atomic_store(&s.running, 0);
+	assert_int_equal(sched_runner_tick(&r, &s, 1003, false), SCHED_RUNNER_NONE);
+	sched_atomic_store(&s.running, 1);
+
+	/* A scheduled START an hour later starts on its first tick. */
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 4600, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_arms_from_earliest_start_after_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	/* Sync stops a stream, and OBS reports the stop 2s later. */
+	time_t stopped = time(NULL) - 3;
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, stopped - 2, true), SCHED_RUNNER_STOP);
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, stopped));
+	time_t earliest = stopped + SCHED_RESTART_DELAY_SEC;
+
+	/* A broadcast that already started gets its START within the delay. */
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-we1", "scheduled", now - 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(s.watchdog_deadline, earliest + SCHED_WATCHDOG_SEC);
+
+	/* The runner starts at the earliest time, so the stream gets the full window. */
+	assert_int_equal(sched_runner_tick(&r, &s, earliest - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, earliest, false), SCHED_RUNNER_START);
+	assert_true(s.watchdog_deadline - earliest >= SCHED_WATCHDOG_SEC);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_future_start_ignores_old_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	/* A recent stop ends its delay before the broadcast starts. */
+	time_t now = time(NULL);
+	assert_false(sched_runner_on_streaming_stopped(&r, &s, now - 5));
+	make_broadcast(&mock_broadcast, "bc-we2", "scheduled", now + 60, now + 3600, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(s.watchdog_deadline, now + 60 + SCHED_WATCHDOG_SEC);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_watchdog_transition_deadline_unchanged_by_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+	reset_mocks();
+
+	/* Drive a transition through the runner in real time. */
+	time_t now = time(NULL);
+	make_broadcast(&mock_broadcast, "bc-wt1", "live", now - 3600, now + 60, false);
+	mock_fetch_result = SUBSPLASH_FETCH_OK;
+	scheduler_poll_once(&s);
+	assert_int_equal(sched_runner_tick(&r, &s, now - 200, false), SCHED_RUNNER_START);
+
+	make_broadcast(&mock_broadcast, "bc-wt2", "scheduled", now - 10, now + 3600, false);
+	scheduler_poll_once(&s);
+	assert_int_equal(s.action, SCHED_ACTION_TRANSITION);
+	assert_int_equal(sched_runner_tick(&r, &s, time(NULL), true), SCHED_RUNNER_STOP_FOR_RESTART);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	time_t stopped = time(NULL);
+	assert_true(sched_runner_on_streaming_stopped(&r, &s, stopped));
+
+	/* The deadline adds the transition delay once, not twice. */
+	time_t before = time(NULL);
+	scheduler_poll_once(&s);
+	time_t after = time(NULL);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_true(s.watchdog_deadline >= before + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+	assert_true(s.watchdog_deadline <= after + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+	assert_true(s.watchdog_deadline >= stopped + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_sync_toggle_keeps_scheduler_last_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	init_test_scheduler(&s);
+	reset_mocks();
+
+	s.last_stop_epoch = 1000;
+	assert_true(scheduler_start(&s));
+	wait_for_poll_thread(&s);
+	scheduler_stop(&s);
+	assert_true(scheduler_start(&s));
+	assert_int_equal(s.last_stop_epoch, 1000);
+	wait_for_poll_thread(&s);
+	scheduler_stop(&s);
+
+	destroy_test_scheduler(&s);
+}
+
+/* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
 
@@ -3025,6 +3474,23 @@ int main(void)
 		cmocka_unit_test(test_runner_transition_user_stop_next_broadcast_starts),
 		cmocka_unit_test(test_runner_transition_consumed_at_delay_end_no_start),
 		cmocka_unit_test(test_user_stop_cancels_queued_transition),
+		/* start hold */
+		cmocka_unit_test(test_start_held_behind_queued_transition),
+		cmocka_unit_test(test_start_held_behind_queued_restart),
+		cmocka_unit_test(test_output_retry_held_behind_queued_restart),
+		cmocka_unit_test(test_cache_start_held_behind_queued_transition),
+		cmocka_unit_test(test_start_held_behind_queued_stop),
+		cmocka_unit_test(test_poll_interval_ignores_cleared_hold),
+		/* stop delay */
+		cmocka_unit_test(test_runner_start_waits_after_sync_stop_across_sync_toggle),
+		cmocka_unit_test(test_runner_start_waits_after_sync_stop_request),
+		cmocka_unit_test(test_runner_start_waits_after_user_stop),
+		cmocka_unit_test(test_runner_stop_delay_takes_other_actions),
+		cmocka_unit_test(test_runner_start_long_after_stop_not_delayed),
+		cmocka_unit_test(test_watchdog_arms_from_earliest_start_after_stop),
+		cmocka_unit_test(test_watchdog_future_start_ignores_old_stop),
+		cmocka_unit_test(test_watchdog_transition_deadline_unchanged_by_stop),
+		cmocka_unit_test(test_sync_toggle_keeps_scheduler_last_stop),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

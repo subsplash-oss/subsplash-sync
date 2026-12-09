@@ -24,6 +24,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QMainWindow>
 #include <QByteArray>
 #include <QString>
+#include "compat-atomics.h"
 #include "credential-store.hpp"
 #include "plugin-support.h"
 #include "scheduler-panel.hpp"
@@ -194,7 +195,7 @@ static void on_action_tick()
 {
 	/* Query OBS only while Sync runs, as the runner ignores the value
 	 * otherwise. */
-	bool streaming_active = g_scheduler.running && obs_frontend_streaming_active();
+	bool streaming_active = sched_atomic_load(&g_scheduler.running) && obs_frontend_streaming_active();
 
 	switch (sched_runner_tick(&g_runner, &g_scheduler, time(NULL), streaming_active)) {
 	case SCHED_RUNNER_START:
@@ -284,7 +285,8 @@ static void autostart_scheduler_if_enabled(void)
 
 static void on_frontend_event(enum obs_frontend_event event, void *)
 {
-	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && sched_runner_on_streaming_stopped(&g_runner, time(NULL)))
+	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED &&
+	    sched_runner_on_streaming_stopped(&g_runner, &g_scheduler, time(NULL)))
 		obs_log(LOG_INFO, "Stream fully stopped, restart delay begins now");
 
 	/* Rebind before the output starts. OBS creates the output lazily in

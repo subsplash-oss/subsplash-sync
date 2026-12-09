@@ -24,6 +24,16 @@ static bool watchdog_restart_due(const scheduler_t *scheduler, bool is_scheduled
 static bool watchdog_give_up_due(const scheduler_t *scheduler, bool is_scheduled, bool simulated, time_t now);
 static bool output_retry_due(const scheduler_t *scheduler, time_t now);
 
+static long start_lead_sec(const scheduler_t *scheduler)
+{
+	return sched_atomic_load(&scheduler->start_lead_minutes) * 60;
+}
+
+static long stop_lag_sec(const scheduler_t *scheduler)
+{
+	return sched_atomic_load(&scheduler->stop_lag_minutes) * 60;
+}
+
 /* ------------------------------------------------------------------ */
 /* Jittered backoff: 2s, 4s, 8s ... capped at 60s.                   */
 /* ------------------------------------------------------------------ */
@@ -56,8 +66,8 @@ bool scheduler_init(scheduler_t *scheduler)
 	pthread_mutex_init(&scheduler->stop_mutex, NULL);
 	pthread_cond_init(&scheduler->stop_cond, NULL);
 	srand((unsigned)(time(NULL) ^ getpid()));
-	scheduler->start_lead_minutes = SCHED_DEFAULT_START_LEAD_MINUTES;
-	scheduler->stop_lag_minutes = SCHED_DEFAULT_STOP_LAG_MINUTES;
+	sched_atomic_store(&scheduler->start_lead_minutes, SCHED_DEFAULT_START_LEAD_MINUTES);
+	sched_atomic_store(&scheduler->stop_lag_minutes, SCHED_DEFAULT_STOP_LAG_MINUTES);
 	scheduler->cached_start_epoch = 0;
 	scheduler->cached_end_epoch = 0;
 	return true;
@@ -70,19 +80,20 @@ void scheduler_configure(scheduler_t *scheduler, const char *base_url, const cha
 	if (scheduler->api.initialized)
 		subsplash_client_update(&scheduler->api, base_url, client_id, client_secret, app_key);
 	else
-		subsplash_client_init(&scheduler->api, base_url, client_id, client_secret, app_key, scheduler->running);
-	scheduler->start_lead_minutes = start_lead_minutes;
-	scheduler->stop_lag_minutes = stop_lag_minutes;
+		subsplash_client_init(&scheduler->api, base_url, client_id, client_secret, app_key,
+				      sched_atomic_load(&scheduler->running) != 0);
+	sched_atomic_store(&scheduler->start_lead_minutes, start_lead_minutes);
+	sched_atomic_store(&scheduler->stop_lag_minutes, stop_lag_minutes);
 }
 
 bool scheduler_start(scheduler_t *scheduler)
 {
-	if (scheduler->running)
+	if (sched_atomic_load(&scheduler->running))
 		return true;
 
 	sched_atomic_store(&scheduler->action, SCHED_ACTION_NONE);
 	scheduler->stop_requested = false;
-	scheduler->running = true;
+	sched_atomic_store(&scheduler->running, 1);
 	scheduler->acted_started = false;
 	scheduler->acted_stopped = false;
 	scheduler->acted_broadcast_id[0] = '\0';
@@ -102,6 +113,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->output_retry_pending = false;
 	scheduler->output_retry_at = 0;
 	scheduler->output_retry_count = 0;
+	scheduler->start_held = false;
 	scheduler->user_stopped = false;
 	scheduler->broadcast_live = false;
 	sched_atomic_store(&scheduler->user_stop_event, 0);
@@ -110,7 +122,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	subsplash_client_set_sync_enabled(&scheduler->api, true);
 
 	if (pthread_create(&scheduler->thread, NULL, scheduler_thread_func, scheduler) != 0) {
-		scheduler->running = false;
+		sched_atomic_store(&scheduler->running, 0);
 		subsplash_client_set_sync_enabled(&scheduler->api, false);
 		obs_log(LOG_ERROR, "Failed to create scheduler thread");
 		return false;
@@ -121,7 +133,7 @@ bool scheduler_start(scheduler_t *scheduler)
 
 void scheduler_stop(scheduler_t *scheduler)
 {
-	if (!scheduler->running)
+	if (!sched_atomic_load(&scheduler->running))
 		return;
 
 	pthread_mutex_lock(&scheduler->stop_mutex);
@@ -134,7 +146,7 @@ void scheduler_stop(scheduler_t *scheduler)
 	subsplash_client_abort(&scheduler->api);
 
 	pthread_join(scheduler->thread, NULL);
-	scheduler->running = false;
+	sched_atomic_store(&scheduler->running, 0);
 	subsplash_client_set_sync_enabled(&scheduler->api, false);
 
 	/* Clear the published next-poll time so a stopped scheduler doesn't
@@ -149,7 +161,7 @@ void scheduler_stop(scheduler_t *scheduler)
 
 void scheduler_destroy(scheduler_t *scheduler)
 {
-	if (scheduler->running)
+	if (sched_atomic_load(&scheduler->running))
 		scheduler_stop(scheduler);
 
 	pthread_mutex_destroy(&scheduler->lock);
@@ -239,8 +251,7 @@ int compute_poll_interval(const scheduler_t *scheduler)
 	if (scheduler->cached_start_epoch <= 0) {
 		interval = SCHED_POLL_IDLE_SEC;
 	} else {
-		time_t trigger =
-			scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
+		time_t trigger = scheduler->cached_start_epoch - start_lead_sec(scheduler) + SCHED_START_OFFSET_SEC;
 		long secs_to_event = (long)(trigger - now);
 
 		if (secs_to_event <= 0) {
@@ -274,7 +285,7 @@ int compute_poll_interval(const scheduler_t *scheduler)
 	 * above.
 	 */
 	if (scheduler->acted_started && !scheduler->acted_stopped && scheduler->cached_end_epoch > 0) {
-		time_t trigger_stop = scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60);
+		time_t trigger_stop = scheduler->cached_end_epoch + stop_lag_sec(scheduler);
 		long secs_to_stop = (long)(trigger_stop - now);
 
 		if (secs_to_stop <= 0) {
@@ -319,6 +330,10 @@ int compute_poll_interval(const scheduler_t *scheduler)
 			interval = (int)secs_to_watchdog;
 		}
 	}
+
+	/* A held START is signaled again once the runner takes the queued action. */
+	if (scheduler->start_held && interval > 1)
+		interval = 1;
 
 	return interval;
 }
@@ -477,7 +492,7 @@ static void check_cached_stop(scheduler_t *scheduler, time_t now)
 	if (scheduler->acted_stopped)
 		return;
 
-	time_t trigger_stop = scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60);
+	time_t trigger_stop = scheduler->cached_end_epoch + stop_lag_sec(scheduler);
 
 	if (now >= trigger_stop) {
 		obs_log(LOG_INFO, "Signaling STOP from cached end time for broadcast %s",
@@ -498,7 +513,7 @@ static bool restart_ends_after_stop(const scheduler_t *scheduler, time_t now)
 {
 	if (scheduler->cached_end_epoch <= 0)
 		return false;
-	return now + SCHED_RESTART_DELAY_SEC >= scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60);
+	return now + SCHED_RESTART_DELAY_SEC >= scheduler->cached_end_epoch + stop_lag_sec(scheduler);
 }
 
 /*
@@ -543,7 +558,7 @@ static bool output_retry_due(const scheduler_t *scheduler, time_t now)
 		return false;
 	if (scheduler->broadcast_live)
 		return false;
-	if (scheduler->cached_end_epoch > 0 && now >= scheduler->cached_end_epoch + (scheduler->stop_lag_minutes * 60))
+	if (scheduler->cached_end_epoch > 0 && now >= scheduler->cached_end_epoch + stop_lag_sec(scheduler))
 		return false;
 	return now >= scheduler->output_retry_at;
 }
@@ -615,15 +630,39 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 /* ------------------------------------------------------------------ */
 
 /*
+ * Queue a START unless a STOP, RESTART, or TRANSITION is queued. The runner
+ * must take that action first, or OBS never stops and reconnects. Returns
+ * false when the START is held; the caller then keeps its state so the next
+ * poll signals START again.
+ */
+static bool signal_start(scheduler_t *scheduler)
+{
+	if (sched_atomic_cas(&scheduler->action, SCHED_ACTION_NONE, SCHED_ACTION_START) ||
+	    sched_atomic_cas(&scheduler->action, SCHED_ACTION_START, SCHED_ACTION_START))
+		return true;
+
+	scheduler->start_held = true;
+	obs_log(LOG_INFO, "Holding START for broadcast %s until the queued action is taken",
+		scheduler->acted_broadcast_id);
+	return false;
+}
+
+/*
  * Signal START for a due output retry. Returns false and signals nothing
- * when a STOP is already queued for the broadcast.
+ * when a STOP is already queued for the broadcast, or when the START is
+ * held. A held retry stays pending.
  */
 static bool fire_output_retry(scheduler_t *scheduler)
 {
-	scheduler->output_retry_pending = false;
-
-	if (scheduler->acted_stopped)
+	if (scheduler->acted_stopped) {
+		scheduler->output_retry_pending = false;
 		return false;
+	}
+
+	if (!signal_start(scheduler))
+		return false;
+
+	scheduler->output_retry_pending = false;
 
 	/*
 	 * The retried connection needs a full watchdog window before the
@@ -632,7 +671,6 @@ static bool fire_output_retry(scheduler_t *scheduler)
 	if (scheduler->watchdog_deadline > 0 && !scheduler->watchdog_gave_up)
 		scheduler->watchdog_deadline = time(NULL) + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
 
-	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 	obs_log(LOG_INFO, "Retrying stream start for broadcast %s", scheduler->acted_broadcast_id);
 	set_status(scheduler, "Retrying stream start", NULL);
 	return true;
@@ -656,6 +694,21 @@ static void withdraw_simulated_start(scheduler_t *scheduler, const subsplash_bro
 }
 
 /*
+ * The watchdog window starts at `base`, or at the earliest start the action
+ * runner allows after the last stop when that is later.
+ */
+static time_t watchdog_arm_from(scheduler_t *scheduler, time_t base)
+{
+	pthread_mutex_lock(&scheduler->lock);
+	time_t last_stop = scheduler->last_stop_epoch;
+	pthread_mutex_unlock(&scheduler->lock);
+
+	if (last_stop > 0 && last_stop + SCHED_RESTART_DELAY_SEC > base)
+		return last_stop + SCHED_RESTART_DELAY_SEC;
+	return base;
+}
+
+/*
  * Fail open during an API outage: start the new broadcast of a transition
  * from fresh cached data when that broadcast should stream now.
  */
@@ -671,17 +724,18 @@ static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
 	if (!(scheduler->cached_scheduled || scheduler->cached_live) || scheduler->cached_simulated_live)
 		return false;
 
-	time_t trigger_start =
-		scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
+	time_t trigger_start = scheduler->cached_start_epoch - start_lead_sec(scheduler) + SCHED_START_OFFSET_SEC;
 	if (now < trigger_start || now >= scheduler->cached_end_epoch)
 		return false;
+	if (!signal_start(scheduler))
+		return false;
 
-	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 	obs_log(LOG_INFO, "API unavailable; starting broadcast %s from cached data after transition",
 		scheduler->acted_broadcast_id);
 	if (!scheduler->cached_live) {
 		time_t arm_from = now > scheduler->cached_start_epoch ? now : scheduler->cached_start_epoch;
-		scheduler->watchdog_deadline = arm_from + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+		scheduler->watchdog_deadline =
+			watchdog_arm_from(scheduler, arm_from + SCHED_RESTART_DELAY_SEC) + SCHED_WATCHDOG_SEC;
 		scheduler->watchdog_restarts = 0;
 	}
 	scheduler->transition_restart = false;
@@ -692,6 +746,8 @@ static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
 
 static void scheduler_poll_once(scheduler_t *scheduler)
 {
+	scheduler->start_held = false;
+
 	bool event_status = scheduler_process_events(scheduler);
 	bool retry_due = output_retry_due(scheduler, time(NULL));
 
@@ -804,8 +860,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	}
 
 	time_t now = time(NULL);
-	time_t trigger_start = broadcast.start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
-	time_t trigger_stop = broadcast.end_epoch + (scheduler->stop_lag_minutes * 60);
+	time_t trigger_start = broadcast.start_epoch - start_lead_sec(scheduler) + SCHED_START_OFFSET_SEC;
+	time_t trigger_stop = broadcast.end_epoch + stop_lag_sec(scheduler);
 
 	bool is_scheduled = strcmp(broadcast.status, "scheduled") == 0;
 	bool is_live = strcmp(broadcast.status, "live") == 0;
@@ -849,7 +905,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		 * a far-future broadcast.
 		 */
 		if (scheduler->acted_started && !scheduler->acted_stopped) {
-			time_t next_trigger_start = broadcast.start_epoch - (scheduler->start_lead_minutes * 60);
+			time_t next_trigger_start = broadcast.start_epoch - start_lead_sec(scheduler);
 
 			if (now >= next_trigger_start) {
 				/*
@@ -939,7 +995,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	 * window. Its later START is a normal start.
 	 */
 	if (scheduler->transition_restart && !scheduler->acted_started &&
-	    now < broadcast.start_epoch - (scheduler->start_lead_minutes * 60))
+	    now < broadcast.start_epoch - start_lead_sec(scheduler))
 		scheduler->transition_restart = false;
 
 	/*
@@ -972,19 +1028,20 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			 * the next broadcast appears.
 			 */
 			scheduler->acted_stopped = true;
-		} else {
-			sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
+			scheduler->acted_started = true;
+		} else if (signal_start(scheduler)) {
 			obs_log(LOG_INFO, "Signaling START for broadcast %s", broadcast.id);
 			if (!is_live) {
 				time_t arm_from = now > broadcast.start_epoch ? now : broadcast.start_epoch;
 				if (scheduler->transition_restart)
 					arm_from += SCHED_RESTART_DELAY_SEC;
-				scheduler->watchdog_deadline = arm_from + SCHED_WATCHDOG_SEC;
+				scheduler->watchdog_deadline =
+					watchdog_arm_from(scheduler, arm_from) + SCHED_WATCHDOG_SEC;
 				scheduler->watchdog_restarts = 0;
 			}
 			scheduler->transition_restart = false;
+			scheduler->acted_started = true;
 		}
-		scheduler->acted_started = true;
 	}
 
 	/*
@@ -1054,10 +1111,25 @@ void sched_runner_init(sched_runner_t *runner)
 	memset(runner, 0, sizeof(*runner));
 }
 
-static void runner_request_sync_stop(sched_runner_t *runner, time_t now)
+static void runner_note_stop(sched_runner_t *runner, scheduler_t *scheduler, time_t now)
+{
+	runner->last_stop_time = now;
+	pthread_mutex_lock(&scheduler->lock);
+	scheduler->last_stop_epoch = now;
+	pthread_mutex_unlock(&scheduler->lock);
+}
+
+static void runner_request_sync_stop(sched_runner_t *runner, scheduler_t *scheduler, time_t now)
 {
 	runner->sync_stop_time = now;
+	runner_note_stop(runner, scheduler, now);
 	sched_atomic_store(&runner->sync_stop_requested, 1);
+}
+
+/* A start now could overlap the teardown of the last stop. */
+static bool runner_in_stop_delay(const sched_runner_t *runner, time_t now)
+{
+	return runner->last_stop_time > 0 && now - runner->last_stop_time < SCHED_RESTART_DELAY_SEC;
 }
 
 static void runner_clear_restart(sched_runner_t *runner)
@@ -1069,8 +1141,11 @@ static void runner_clear_restart(sched_runner_t *runner)
 
 sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active)
 {
-	/* Turning Sync off cancels a restart and forgets a Sync stop. */
-	if (!scheduler->running) {
+	/*
+	 * Turning Sync off cancels a restart and forgets a Sync stop. It keeps
+	 * the last stop time, so the next start still waits the delay.
+	 */
+	if (!sched_atomic_load(&scheduler->running)) {
 		runner_clear_restart(runner);
 		sched_atomic_store(&runner->sync_stop_requested, 0);
 		return SCHED_RUNNER_NONE;
@@ -1091,7 +1166,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 	if (sched_atomic_load(&runner->restart_pending)) {
 		if (!runner->restart_stream_fully_stopped)
 			return SCHED_RUNNER_NONE;
-		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
+		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC || runner_in_stop_delay(runner, now))
 			return SCHED_RUNNER_NONE;
 
 		bool needs_start = runner->restart_needs_start;
@@ -1106,7 +1181,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		if (action == SCHED_ACTION_STOP) {
 			if (!streaming_active)
 				return SCHED_RUNNER_NONE;
-			runner_request_sync_stop(runner, now);
+			runner_request_sync_stop(runner, scheduler, now);
 			return SCHED_RUNNER_STOP;
 		}
 
@@ -1122,12 +1197,24 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		return SCHED_RUNNER_START_AFTER_RESTART;
 	}
 
+	/*
+	 * Leave a START queued until the delay after the last stop ends. A
+	 * queued STOP, RESTART, or TRANSITION is taken now; the poll never
+	 * replaces one of those with a START.
+	 */
+	if (runner_in_stop_delay(runner, now)) {
+		long queued = sched_atomic_load(&scheduler->action);
+
+		if (queued == SCHED_ACTION_NONE || queued == SCHED_ACTION_START)
+			return SCHED_RUNNER_NONE;
+	}
+
 	long action = scheduler_consume_action(scheduler);
 	if (action == SCHED_ACTION_START)
 		return SCHED_RUNNER_START;
 
 	if (action == SCHED_ACTION_STOP) {
-		runner_request_sync_stop(runner, now);
+		runner_request_sync_stop(runner, scheduler, now);
 		return SCHED_RUNNER_STOP;
 	}
 
@@ -1137,7 +1224,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		sched_atomic_store(&runner->restart_pending, 1);
 		if (streaming_active) {
 			runner->restart_stream_fully_stopped = false;
-			runner_request_sync_stop(runner, now);
+			runner_request_sync_stop(runner, scheduler, now);
 			return SCHED_RUNNER_STOP_FOR_RESTART;
 		}
 		/* The output already stopped (for example after a failed start),
@@ -1150,11 +1237,14 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 }
 
 /*
- * Handle OBS_FRONTEND_EVENT_STREAMING_STOPPED. Returns true when the event
- * starts the restart delay.
+ * Handle OBS_FRONTEND_EVENT_STREAMING_STOPPED, with Sync on or off. Records
+ * the stop for the start delay. Returns true when the event starts the
+ * restart delay.
  */
-bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now)
+bool sched_runner_on_streaming_stopped(sched_runner_t *runner, scheduler_t *scheduler, time_t now)
 {
+	runner_note_stop(runner, scheduler, now);
+
 	if (!sched_atomic_load(&runner->restart_pending))
 		return false;
 
@@ -1171,7 +1261,7 @@ bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now)
  */
 sched_output_stop_t sched_runner_on_output_stop(sched_runner_t *runner, scheduler_t *scheduler, bool output_success)
 {
-	if (!scheduler->running)
+	if (!sched_atomic_load(&scheduler->running))
 		return SCHED_OUTPUT_STOP_IGNORE;
 
 	bool sync_stop = sched_atomic_exchange(&runner->sync_stop_requested, 0) != 0;

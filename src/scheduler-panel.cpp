@@ -438,7 +438,7 @@ void SchedulerPanel::LoadSettings()
 	 * scheduler's client and re-saving settings on every launch. Match the
 	 * OnStatusTick pattern and update the button state silently. */
 	enable_btn->blockSignals(true);
-	enable_btn->setChecked(g_scheduler_enabled && g_scheduler.running);
+	enable_btn->setChecked(g_scheduler_enabled && sched_atomic_load(&g_scheduler.running));
 	enable_btn->blockSignals(false);
 	enable_btn->setText(enable_btn->isChecked() ? T("Buttons.Disable") : T("Buttons.Enable"));
 	refresh_btn->setEnabled(enable_btn->isChecked());
@@ -456,7 +456,7 @@ void SchedulerPanel::LoadSettings()
 	/* Populate the Connection field with a real result instead of leaving it
 	 * "Unknown". When the scheduler is already running, OnStatusTick reflects
 	 * live health, so only probe here while it's stopped. */
-	if (CredsComplete() && !g_scheduler.running)
+	if (CredsComplete() && !sched_atomic_load(&g_scheduler.running))
 		StartConnectionCheck(false);
 	else if (!CredsComplete())
 		SetLabelState(conn_status_label, StatusColor::Grey);
@@ -608,7 +608,7 @@ void SchedulerPanel::OnFieldChanged()
 
 	SaveSettings();
 
-	if (g_scheduler.running) {
+	if (sched_atomic_load(&g_scheduler.running)) {
 		scheduler_configure(&g_scheduler, DEFAULT_BASE_URL, client_id_edit->text().toUtf8().constData(),
 				    client_secret_edit->text().toUtf8().constData(),
 				    app_key_edit->text().toUtf8().constData(), start_lead_spin->value(),
@@ -671,7 +671,7 @@ void SchedulerPanel::OnEnableToggled()
 
 void SchedulerPanel::OnStatusTick()
 {
-	bool running = g_scheduler.running;
+	bool running = sched_atomic_load(&g_scheduler.running) != 0;
 
 	if (enable_btn->isChecked() != running) {
 		enable_btn->blockSignals(true);
