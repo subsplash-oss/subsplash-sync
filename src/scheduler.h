@@ -129,6 +129,12 @@ typedef struct {
 	time_t output_retry_at;
 	int output_retry_count;
 
+	/*
+	 * Set when this poll held a START behind a queued STOP, RESTART, or
+	 * TRANSITION, so the next poll comes soon. Poll-thread owned.
+	 */
+	bool start_held;
+
 	/* Manual stop guard and live state, owned by the poll thread. */
 	bool user_stopped;
 	bool broadcast_live;

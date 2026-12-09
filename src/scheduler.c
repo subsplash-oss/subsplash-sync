@@ -102,6 +102,7 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->output_retry_pending = false;
 	scheduler->output_retry_at = 0;
 	scheduler->output_retry_count = 0;
+	scheduler->start_held = false;
 	scheduler->user_stopped = false;
 	scheduler->broadcast_live = false;
 	sched_atomic_store(&scheduler->user_stop_event, 0);
@@ -319,6 +320,10 @@ int compute_poll_interval(const scheduler_t *scheduler)
 			interval = (int)secs_to_watchdog;
 		}
 	}
+
+	/* A held START is signaled again once the runner takes the queued action. */
+	if (scheduler->start_held && interval > 1)
+		interval = 1;
 
 	return interval;
 }
@@ -615,15 +620,39 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 /* ------------------------------------------------------------------ */
 
 /*
+ * Queue a START unless a STOP, RESTART, or TRANSITION is queued. The runner
+ * must take that action first, or OBS never stops and reconnects. Returns
+ * false when the START is held; the caller then keeps its state so the next
+ * poll signals START again.
+ */
+static bool signal_start(scheduler_t *scheduler)
+{
+	if (sched_atomic_cas(&scheduler->action, SCHED_ACTION_NONE, SCHED_ACTION_START) ||
+	    sched_atomic_cas(&scheduler->action, SCHED_ACTION_START, SCHED_ACTION_START))
+		return true;
+
+	scheduler->start_held = true;
+	obs_log(LOG_INFO, "Holding START for broadcast %s until the queued action is taken",
+		scheduler->acted_broadcast_id);
+	return false;
+}
+
+/*
  * Signal START for a due output retry. Returns false and signals nothing
- * when a STOP is already queued for the broadcast.
+ * when a STOP is already queued for the broadcast, or when the START is
+ * held. A held retry stays pending.
  */
 static bool fire_output_retry(scheduler_t *scheduler)
 {
-	scheduler->output_retry_pending = false;
-
-	if (scheduler->acted_stopped)
+	if (scheduler->acted_stopped) {
+		scheduler->output_retry_pending = false;
 		return false;
+	}
+
+	if (!signal_start(scheduler))
+		return false;
+
+	scheduler->output_retry_pending = false;
 
 	/*
 	 * The retried connection needs a full watchdog window before the
@@ -632,7 +661,6 @@ static bool fire_output_retry(scheduler_t *scheduler)
 	if (scheduler->watchdog_deadline > 0 && !scheduler->watchdog_gave_up)
 		scheduler->watchdog_deadline = time(NULL) + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
 
-	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 	obs_log(LOG_INFO, "Retrying stream start for broadcast %s", scheduler->acted_broadcast_id);
 	set_status(scheduler, "Retrying stream start", NULL);
 	return true;
@@ -675,8 +703,9 @@ static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
 		scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
 	if (now < trigger_start || now >= scheduler->cached_end_epoch)
 		return false;
+	if (!signal_start(scheduler))
+		return false;
 
-	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
 	obs_log(LOG_INFO, "API unavailable; starting broadcast %s from cached data after transition",
 		scheduler->acted_broadcast_id);
 	if (!scheduler->cached_live) {
@@ -692,6 +721,8 @@ static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
 
 static void scheduler_poll_once(scheduler_t *scheduler)
 {
+	scheduler->start_held = false;
+
 	bool event_status = scheduler_process_events(scheduler);
 	bool retry_due = output_retry_due(scheduler, time(NULL));
 
@@ -972,8 +1003,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 			 * the next broadcast appears.
 			 */
 			scheduler->acted_stopped = true;
-		} else {
-			sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
+			scheduler->acted_started = true;
+		} else if (signal_start(scheduler)) {
 			obs_log(LOG_INFO, "Signaling START for broadcast %s", broadcast.id);
 			if (!is_live) {
 				time_t arm_from = now > broadcast.start_epoch ? now : broadcast.start_epoch;
@@ -983,8 +1014,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 				scheduler->watchdog_restarts = 0;
 			}
 			scheduler->transition_restart = false;
+			scheduler->acted_started = true;
 		}
-		scheduler->acted_started = true;
 	}
 
 	/*
