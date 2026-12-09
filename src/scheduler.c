@@ -1088,7 +1088,14 @@ void sched_runner_init(sched_runner_t *runner)
 static void runner_request_sync_stop(sched_runner_t *runner, time_t now)
 {
 	runner->sync_stop_time = now;
+	runner->last_stop_time = now;
 	sched_atomic_store(&runner->sync_stop_requested, 1);
+}
+
+/* A start now could overlap the teardown of the last stop. */
+static bool runner_in_stop_delay(const sched_runner_t *runner, time_t now)
+{
+	return runner->last_stop_time > 0 && now - runner->last_stop_time < SCHED_RESTART_DELAY_SEC;
 }
 
 static void runner_clear_restart(sched_runner_t *runner)
@@ -1100,7 +1107,10 @@ static void runner_clear_restart(sched_runner_t *runner)
 
 sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active)
 {
-	/* Turning Sync off cancels a restart and forgets a Sync stop. */
+	/*
+	 * Turning Sync off cancels a restart and forgets a Sync stop. It keeps
+	 * the last stop time, so the next start still waits the delay.
+	 */
 	if (!scheduler->running) {
 		runner_clear_restart(runner);
 		sched_atomic_store(&runner->sync_stop_requested, 0);
@@ -1122,7 +1132,7 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 	if (sched_atomic_load(&runner->restart_pending)) {
 		if (!runner->restart_stream_fully_stopped)
 			return SCHED_RUNNER_NONE;
-		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
+		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC || runner_in_stop_delay(runner, now))
 			return SCHED_RUNNER_NONE;
 
 		bool needs_start = runner->restart_needs_start;
@@ -1153,6 +1163,18 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		return SCHED_RUNNER_START_AFTER_RESTART;
 	}
 
+	/*
+	 * Leave a START queued until the delay after the last stop ends. A
+	 * queued STOP, RESTART, or TRANSITION is taken now; the poll never
+	 * replaces one of those with a START.
+	 */
+	if (runner_in_stop_delay(runner, now)) {
+		long queued = sched_atomic_load(&scheduler->action);
+
+		if (queued == SCHED_ACTION_NONE || queued == SCHED_ACTION_START)
+			return SCHED_RUNNER_NONE;
+	}
+
 	long action = scheduler_consume_action(scheduler);
 	if (action == SCHED_ACTION_START)
 		return SCHED_RUNNER_START;
@@ -1181,11 +1203,14 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 }
 
 /*
- * Handle OBS_FRONTEND_EVENT_STREAMING_STOPPED. Returns true when the event
- * starts the restart delay.
+ * Handle OBS_FRONTEND_EVENT_STREAMING_STOPPED, with Sync on or off. Records
+ * the stop for the start delay. Returns true when the event starts the
+ * restart delay.
  */
 bool sched_runner_on_streaming_stopped(sched_runner_t *runner, time_t now)
 {
+	runner->last_stop_time = now;
+
 	if (!sched_atomic_load(&runner->restart_pending))
 		return false;
 

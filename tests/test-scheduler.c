@@ -3107,6 +3107,126 @@ static void test_poll_interval_ignores_cleared_hold(void **state)
 }
 
 /* ================================================================== */
+/* Stop delay tests                                                   */
+/* ================================================================== */
+
+static void test_runner_start_waits_after_sync_stop_across_sync_toggle(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* Sync stops the stream, and OBS reports the stop at 1003. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP);
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_SYNC);
+	assert_false(sched_runner_on_streaming_stopped(&r, 1003));
+
+	/* Sync is turned off and on again. */
+	s.running = false;
+	assert_int_equal(sched_runner_tick(&r, &s, 1004, false), SCHED_RUNNER_NONE);
+	s.running = true;
+
+	/* A START within the delay waits and stays queued. */
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1005, false), SCHED_RUNNER_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(sched_runner_tick(&r, &s, 1003 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(s.action, SCHED_ACTION_START);
+	assert_int_equal(sched_runner_tick(&r, &s, 1003 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_START);
+	assert_int_equal(s.action, SCHED_ACTION_NONE);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_start_waits_after_sync_stop_request(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* A STOP with OBS already stopped sends no STREAMING_STOPPED. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, false), SCHED_RUNNER_STOP);
+	s.running = false;
+	assert_int_equal(sched_runner_tick(&r, &s, 1001, false), SCHED_RUNNER_NONE);
+	s.running = true;
+
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_start_waits_after_user_stop(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	/* The user stops a stream while Sync is off. */
+	s.running = false;
+	assert_int_equal(sched_runner_on_output_stop(&r, &s, true), SCHED_OUTPUT_STOP_IGNORE);
+	assert_false(sched_runner_on_streaming_stopped(&r, 1000));
+	s.running = true;
+
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1010, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1000 + SCHED_RESTART_DELAY_SEC, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_stop_delay_takes_other_actions(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	assert_false(sched_runner_on_streaming_stopped(&r, 1000));
+
+	/* A STOP in the delay is not held. */
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1005, true), SCHED_RUNNER_STOP);
+
+	/* A TRANSITION in the delay waits its own restart delay. */
+	s.action = SCHED_ACTION_TRANSITION;
+	assert_int_equal(sched_runner_tick(&r, &s, 1010, false), SCHED_RUNNER_RESTART_WAIT);
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 1010 + SCHED_RESTART_DELAY_SEC - 1, false), SCHED_RUNNER_NONE);
+	assert_int_equal(sched_runner_tick(&r, &s, 1010 + SCHED_RESTART_DELAY_SEC, false),
+			 SCHED_RUNNER_START_AFTER_RESTART);
+
+	destroy_test_scheduler(&s);
+}
+
+static void test_runner_start_long_after_stop_not_delayed(void **state)
+{
+	(void)state;
+	scheduler_t s;
+	sched_runner_t r;
+	init_runner_test(&s, &r);
+
+	s.action = SCHED_ACTION_STOP;
+	assert_int_equal(sched_runner_tick(&r, &s, 1000, true), SCHED_RUNNER_STOP);
+	assert_false(sched_runner_on_streaming_stopped(&r, 1002));
+	s.running = false;
+	assert_int_equal(sched_runner_tick(&r, &s, 1003, false), SCHED_RUNNER_NONE);
+	s.running = true;
+
+	/* A scheduled START an hour later starts on its first tick. */
+	s.action = SCHED_ACTION_START;
+	assert_int_equal(sched_runner_tick(&r, &s, 4600, false), SCHED_RUNNER_START);
+
+	destroy_test_scheduler(&s);
+}
+
+/* ================================================================== */
 /* main                                                               */
 /* ================================================================== */
 
@@ -3249,6 +3369,12 @@ int main(void)
 		cmocka_unit_test(test_cache_start_held_behind_queued_transition),
 		cmocka_unit_test(test_start_held_behind_queued_stop),
 		cmocka_unit_test(test_poll_interval_ignores_cleared_hold),
+		/* stop delay */
+		cmocka_unit_test(test_runner_start_waits_after_sync_stop_across_sync_toggle),
+		cmocka_unit_test(test_runner_start_waits_after_sync_stop_request),
+		cmocka_unit_test(test_runner_start_waits_after_user_stop),
+		cmocka_unit_test(test_runner_stop_delay_takes_other_actions),
+		cmocka_unit_test(test_runner_start_long_after_stop_not_delayed),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

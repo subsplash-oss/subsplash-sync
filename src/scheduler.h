@@ -211,6 +211,9 @@ typedef struct {
  * before the RTMP connect thread exits, and a start during that teardown
  * crashes inside obs-outputs.
  *
+ * Every start also waits SCHED_RESTART_DELAY_SEC after the last stop, from
+ * any cause, so turning Sync off and on cannot start OBS during a teardown.
+ *
  * The OBS output thread reads restart_pending and reads and writes
  * sync_stop_requested, so both use the sched_atomic_* helpers. The other
  * fields belong to the UI thread.
@@ -228,6 +231,12 @@ typedef struct {
 	 */
 	volatile long sync_stop_requested;
 	time_t sync_stop_time;
+
+	/*
+	 * Time of the last OBS_FRONTEND_EVENT_STREAMING_STOPPED, or of the last
+	 * Sync stop request when that is later. Turning Sync off keeps it.
+	 */
+	time_t last_stop_time;
 } sched_runner_t;
 
 bool scheduler_init(scheduler_t *scheduler);
