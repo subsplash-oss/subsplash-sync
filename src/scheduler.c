@@ -84,6 +84,10 @@ bool scheduler_start(scheduler_t *scheduler)
 	scheduler->acted_broadcast_id[0] = '\0';
 	scheduler->cached_start_epoch = 0;
 	scheduler->cached_end_epoch = 0;
+	scheduler->last_fetch_ok_epoch = 0;
+	scheduler->cached_scheduled = false;
+	scheduler->cached_live = false;
+	scheduler->cached_simulated_live = false;
 	scheduler->consecutive_failures = 0;
 	scheduler->next_poll_epoch = 0;
 	scheduler->first_poll_done = 0;
@@ -154,11 +158,12 @@ long scheduler_consume_action(scheduler_t *scheduler)
 	long action = sched_atomic_exchange(&scheduler->action, SCHED_ACTION_NONE);
 
 	/*
-	 * A user stop cancels a start or restart queued just before it. The
-	 * action is still consumed so it cannot fire on a later tick.
+	 * A user stop cancels a start, restart, or transition queued just
+	 * before it. The action is still consumed so it cannot fire on a later
+	 * tick.
 	 */
 	if (sched_atomic_load(&scheduler->user_stop_latched) &&
-	    (action == SCHED_ACTION_START || action == SCHED_ACTION_RESTART))
+	    (action == SCHED_ACTION_START || action == SCHED_ACTION_RESTART || action == SCHED_ACTION_TRANSITION))
 		return SCHED_ACTION_NONE;
 
 	return action;
@@ -559,6 +564,21 @@ static bool scheduler_process_events(scheduler_t *scheduler)
 				scheduler->acted_broadcast_id);
 			set_status(scheduler, "Stopped by user", NULL);
 			status_set = true;
+		} else if (scheduler->transition_restart && !scheduler->acted_started) {
+			/*
+			 * A stop during a transition is a stop of the new
+			 * broadcast, so Sync never starts it. The latch stays
+			 * set and cancels the pending restart.
+			 */
+			sched_atomic_store(&scheduler->user_stop_latched, 1);
+			scheduler->user_stopped = true;
+			scheduler->acted_started = true;
+			scheduler->acted_stopped = true;
+			scheduler->transition_restart = false;
+			obs_log(LOG_INFO, "User stopped the stream during a transition; broadcast %s will not start",
+				scheduler->acted_broadcast_id);
+			set_status(scheduler, "Stopped by user", NULL);
+			status_set = true;
 		} else {
 			/*
 			 * The stop was not for a stream Sync started for the
@@ -614,6 +634,58 @@ static bool fire_output_retry(scheduler_t *scheduler)
 	return true;
 }
 
+/*
+ * Withdraw a START the runner has not consumed when the broadcast turned
+ * simulated-live. A transition holds its START until the restart delay ends.
+ */
+static void withdraw_simulated_start(scheduler_t *scheduler, const subsplash_broadcast_t *broadcast)
+{
+	if (!broadcast->simulated_live || !scheduler->acted_started || scheduler->acted_stopped)
+		return;
+	if (!sched_atomic_cas(&scheduler->action, SCHED_ACTION_START, SCHED_ACTION_NONE))
+		return;
+
+	obs_log(LOG_INFO, "Withdrawing START for simulated-live broadcast %s", broadcast->id);
+	scheduler->acted_stopped = true;
+	scheduler->watchdog_deadline = 0;
+	scheduler->output_retry_pending = false;
+}
+
+/*
+ * Fail open during an API outage: start the new broadcast of a transition
+ * from fresh cached data when that broadcast should stream now.
+ */
+static bool start_transition_from_cache(scheduler_t *scheduler, time_t now)
+{
+	if (!scheduler->transition_restart || scheduler->acted_started || scheduler->acted_stopped)
+		return false;
+	if (scheduler->user_stopped || sched_atomic_load(&scheduler->user_stop_latched))
+		return false;
+	if (scheduler->last_fetch_ok_epoch <= 0 ||
+	    now - scheduler->last_fetch_ok_epoch > SCHED_TRANSITION_FAILOPEN_MAX_AGE_SEC)
+		return false;
+	if (!(scheduler->cached_scheduled || scheduler->cached_live) || scheduler->cached_simulated_live)
+		return false;
+
+	time_t trigger_start =
+		scheduler->cached_start_epoch - (scheduler->start_lead_minutes * 60) + SCHED_START_OFFSET_SEC;
+	if (now < trigger_start || now >= scheduler->cached_end_epoch)
+		return false;
+
+	sched_atomic_exchange(&scheduler->action, SCHED_ACTION_START);
+	obs_log(LOG_INFO, "API unavailable; starting broadcast %s from cached data after transition",
+		scheduler->acted_broadcast_id);
+	if (!scheduler->cached_live) {
+		time_t arm_from = now > scheduler->cached_start_epoch ? now : scheduler->cached_start_epoch;
+		scheduler->watchdog_deadline = arm_from + SCHED_RESTART_DELAY_SEC + SCHED_WATCHDOG_SEC;
+		scheduler->watchdog_restarts = 0;
+	}
+	scheduler->transition_restart = false;
+	scheduler->acted_started = true;
+	set_status(scheduler, "API unavailable — starting broadcast from cached data", NULL);
+	return true;
+}
+
 static void scheduler_poll_once(scheduler_t *scheduler)
 {
 	bool event_status = scheduler_process_events(scheduler);
@@ -634,6 +706,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		check_cached_stop(scheduler, time(NULL));
 		if (retry_due && fire_output_retry(scheduler))
 			return;
+		if (start_transition_from_cache(scheduler, time(NULL)))
+			return;
 		set_status_keep_activity(scheduler, "Not authorized — check your App Key",
 					 "Check your client role and App Key");
 		return;
@@ -650,6 +724,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		check_cached_stop(scheduler, time(NULL));
 		if (retry_due && fire_output_retry(scheduler))
 			return;
+		if (start_transition_from_cache(scheduler, time(NULL)))
+			return;
 		set_status_keep_activity(scheduler, "Connection problem — check your internet (retrying)", NULL);
 		return;
 	}
@@ -658,6 +734,9 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 
 	if (fetch_result == SUBSPLASH_FETCH_NO_DATA || !broadcast.valid) {
 		bool retry_blocked = false;
+
+		/* The tracked broadcast is no longer listed, so its cache is stale. */
+		scheduler->last_fetch_ok_epoch = 0;
 
 		/*
 		 * No broadcasts in the window. If we were tracking one,
@@ -669,6 +748,8 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 				subsplash_client_fetch_by_id(&scheduler->api, scheduler->acted_broadcast_id, &tracked);
 
 			if (by_id_result == SUBSPLASH_FETCH_OK && tracked.valid) {
+				withdraw_simulated_start(scheduler, &tracked);
+
 				bool is_terminal = strcmp(tracked.status, "ended") == 0 ||
 						   strcmp(tracked.status, "never-happened") == 0 ||
 						   strcmp(tracked.status, "on-demand") == 0;
@@ -727,6 +808,11 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	bool is_terminal = strcmp(broadcast.status, "ended") == 0 || strcmp(broadcast.status, "never-happened") == 0 ||
 			   strcmp(broadcast.status, "on-demand") == 0;
 
+	scheduler->last_fetch_ok_epoch = now;
+	scheduler->cached_scheduled = is_scheduled;
+	scheduler->cached_live = is_live;
+	scheduler->cached_simulated_live = broadcast.simulated_live;
+
 	/*
 	 * A due output retry is stale once the tracked broadcast is live,
 	 * terminal, or replaced by a different broadcast. Clear it instead of
@@ -763,17 +849,18 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 
 			if (now >= next_trigger_start) {
 				/*
-				 * Genuine back-to-back: signal RESTART so the
+				 * Genuine back-to-back: signal TRANSITION so the
 				 * old session is closed before we connect for
-				 * the new event. Return below so the RESTART
-				 * action isn't overwritten by a START for the
-				 * new broadcast in the same poll cycle.
+				 * the new event. The new broadcast streams only
+				 * after its own START. Return below so the
+				 * TRANSITION isn't overwritten by that START in
+				 * the same poll cycle.
 				 */
 				obs_log(LOG_INFO,
 					"Broadcast transition: %s -> %s, "
-					"signaling RESTART",
+					"signaling TRANSITION",
 					scheduler->acted_broadcast_id, broadcast.id);
-				sched_atomic_exchange(&scheduler->action, SCHED_ACTION_RESTART);
+				sched_atomic_exchange(&scheduler->action, SCHED_ACTION_TRANSITION);
 				transition = true;
 			} else {
 				/*
@@ -808,7 +895,7 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 		scheduler->cached_end_epoch = broadcast.end_epoch;
 		obs_log(LOG_INFO, "Now tracking broadcast %s", broadcast.id);
 
-		if (sched_atomic_load(&scheduler->action) == SCHED_ACTION_RESTART) {
+		if (transition) {
 			char start_local[32], end_local[32];
 			format_local_time(broadcast.start_epoch, start_local, sizeof(start_local));
 			format_local_time(broadcast.end_epoch, end_local, sizeof(end_local));
@@ -840,6 +927,16 @@ static void scheduler_poll_once(scheduler_t *scheduler)
 	} else {
 		scheduler->broadcast_live = false;
 	}
+
+	withdraw_simulated_start(scheduler, &broadcast);
+
+	/*
+	 * A transition ends when the new broadcast moves out of its start
+	 * window. Its later START is a normal start.
+	 */
+	if (scheduler->transition_restart && !scheduler->acted_started &&
+	    now < broadcast.start_epoch - (scheduler->start_lead_minutes * 60))
+		scheduler->transition_restart = false;
 
 	/*
 	 * Early termination: broadcast was canceled or ended before the
@@ -963,6 +1060,7 @@ static void runner_clear_restart(sched_runner_t *runner)
 {
 	sched_atomic_store(&runner->restart_pending, 0);
 	runner->restart_stream_fully_stopped = false;
+	runner->restart_needs_start = false;
 }
 
 sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *scheduler, time_t now, bool streaming_active)
@@ -992,17 +1090,31 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		if ((now - runner->restart_stop_time) < SCHED_RESTART_DELAY_SEC)
 			return SCHED_RUNNER_NONE;
 
+		bool needs_start = runner->restart_needs_start;
+		long action = scheduler_consume_action(scheduler);
+
+		runner_clear_restart(runner);
+
 		/*
 		 * A STOP queued during the delay cancels the restart. It still
 		 * stops a stream the user started during the delay.
 		 */
-		runner_clear_restart(runner);
-		if (scheduler_consume_action(scheduler) == SCHED_ACTION_STOP) {
+		if (action == SCHED_ACTION_STOP) {
 			if (!streaming_active)
 				return SCHED_RUNNER_NONE;
 			runner_request_sync_stop(runner, now);
 			return SCHED_RUNNER_STOP;
 		}
+
+		/*
+		 * A transition starts only on a START (or a watchdog RESTART)
+		 * for the new broadcast. A START that arrives after the delay
+		 * starts the stream on its own tick.
+		 */
+		if (action == SCHED_ACTION_TRANSITION)
+			return SCHED_RUNNER_NONE;
+		if (needs_start && action != SCHED_ACTION_START && action != SCHED_ACTION_RESTART)
+			return SCHED_RUNNER_NONE;
 		return SCHED_RUNNER_START_AFTER_RESTART;
 	}
 
@@ -1015,8 +1127,9 @@ sched_runner_cmd_t sched_runner_tick(sched_runner_t *runner, scheduler_t *schedu
 		return SCHED_RUNNER_STOP;
 	}
 
-	if (action == SCHED_ACTION_RESTART) {
+	if (action == SCHED_ACTION_RESTART || action == SCHED_ACTION_TRANSITION) {
 		runner->restart_stop_time = now;
+		runner->restart_needs_start = action == SCHED_ACTION_TRANSITION;
 		sched_atomic_store(&runner->restart_pending, 1);
 		if (streaming_active) {
 			runner->restart_stream_fully_stopped = false;

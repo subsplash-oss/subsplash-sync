@@ -12,6 +12,12 @@ extern "C" {
 #define SCHED_ACTION_START   1
 #define SCHED_ACTION_STOP    2
 #define SCHED_ACTION_RESTART 3
+/*
+ * Stop for a broadcast transition and wait out the restart delay. Unlike
+ * RESTART, it never starts the stream by itself: the poll signals START for
+ * the new broadcast once that broadcast should stream.
+ */
+#define SCHED_ACTION_TRANSITION 4
 
 /* What an OBS output stop means to the scheduler. */
 typedef enum {
@@ -19,7 +25,7 @@ typedef enum {
 	SCHED_OUTPUT_STOP_SYNC,
 	SCHED_OUTPUT_STOP_USER,
 	SCHED_OUTPUT_STOP_FAILURE,
-	/* A failure while a restart is pending; the restart starts the stream. */
+	/* A failure while a restart is pending; the restart handles the next start. */
 	SCHED_OUTPUT_STOP_FAILURE_IN_RESTART,
 } sched_output_stop_t;
 
@@ -28,13 +34,16 @@ typedef enum {
 	SCHED_RUNNER_NONE = 0,
 	/* Start streaming for a scheduled START or an output retry. */
 	SCHED_RUNNER_START,
-	/* Start streaming because the restart delay ended. */
+	/*
+	 * Start streaming because the restart delay ended. After a transition,
+	 * only when the poll signaled START for the new broadcast.
+	 */
 	SCHED_RUNNER_START_AFTER_RESTART,
 	/* Stop streaming for a scheduled STOP. */
 	SCHED_RUNNER_STOP,
-	/* Stop streaming for a RESTART; the start follows the restart delay. */
+	/* Stop streaming for a RESTART or TRANSITION; the delay follows. */
 	SCHED_RUNNER_STOP_FOR_RESTART,
-	/* A RESTART with the stream already stopped; only the delay runs. */
+	/* A RESTART or TRANSITION with the stream already stopped. */
 	SCHED_RUNNER_RESTART_WAIT,
 } sched_runner_cmd_t;
 
@@ -57,6 +66,12 @@ typedef enum {
  * new connection is made.
  */
 #define SCHED_RESTART_DELAY_SEC 30
+
+/*
+ * During an API outage, a transition may start the new broadcast from
+ * cached data no older than this.
+ */
+#define SCHED_TRANSITION_FAILOPEN_MAX_AGE_SEC 180
 
 /*
  * Auto-start fires this many seconds after the start-lead trigger so the
@@ -101,9 +116,11 @@ typedef struct {
 	bool watchdog_gave_up;
 
 	/*
-	 * Set when a broadcast transition signals RESTART, and cleared when
+	 * Set when a broadcast transition signals TRANSITION, and cleared when
 	 * the START for the new broadcast is signaled. That stream starts
 	 * after the restart delay, so its watchdog window includes the delay.
+	 * A user stop while it is set counts as a user stop of the new
+	 * broadcast.
 	 */
 	bool transition_restart;
 
@@ -124,10 +141,10 @@ typedef struct {
 	volatile long output_failure_event;
 
 	/*
-	 * Set when the user stops the stream. A queued START or RESTART is
-	 * dropped while it is set, so a stop cannot be undone by an action
+	 * Set when the user stops the stream. A queued START, RESTART, or
+	 * TRANSITION is dropped while it is set, so a stop cannot be undone by an action
 	 * queued just before it. Cleared when a new broadcast is tracked, or
-	 * when the stop is not for a stream Sync started.
+	 * when the stop is not for a stream Sync started or is restarting.
 	 */
 	volatile long user_stop_latched;
 
@@ -138,6 +155,15 @@ typedef struct {
 	 */
 	time_t cached_start_epoch;
 	time_t cached_end_epoch;
+
+	/*
+	 * Time and status of the last fetch that returned a broadcast. Used
+	 * to start a transition when the API is unavailable. Poll-thread owned.
+	 */
+	time_t last_fetch_ok_epoch;
+	bool cached_scheduled;
+	bool cached_live;
+	bool cached_simulated_live;
 
 	/* Retry backoff state for transient API failures. */
 	int consecutive_failures;
@@ -173,7 +199,8 @@ typedef struct {
  * restart and Sync-stop state between OBS calls.
  *
  * A RESTART stops the stream, waits for OBS_FRONTEND_EVENT_STREAMING_STOPPED
- * (full cleanup) plus SCHED_RESTART_DELAY_SEC, then starts again. Polling
+ * (full cleanup) plus SCHED_RESTART_DELAY_SEC, then starts again. A
+ * TRANSITION waits the same way, then starts only on a queued START. Polling
  * obs_frontend_streaming_active() alone is not safe: OBS clears that flag
  * before the RTMP connect thread exits, and a start during that teardown
  * crashes inside obs-outputs.
@@ -186,6 +213,8 @@ typedef struct {
 	volatile long restart_pending;
 	bool restart_stream_fully_stopped;
 	time_t restart_stop_time;
+	/* The pending restart is a TRANSITION, so it waits for a START. */
+	bool restart_needs_start;
 
 	/*
 	 * Set when Sync stops the stream, so the output-stop callback does
